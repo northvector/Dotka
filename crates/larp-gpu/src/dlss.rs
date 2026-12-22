@@ -130,7 +130,63 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+    resolve_upscaler(on_radeon(ASKED_UPSCALER.load(Relaxed), &crate::ngx_amd::state(), ready(DLSS)), ready)
+}
+
+/// DLSS was chosen before the start, for upscaling or for frame generation,
+/// rather than left to the default. A Radeon loads [`crate::ngx_amd`] for it.
+pub(crate) fn chosen_at_start() -> bool {
+    wanted() && chosen(ASKED_UPSCALER.load(Relaxed), crate::dlssfg::dlss_chosen())
+}
+
+fn chosen(upscaler: u32, frames: bool) -> bool {
+    upscaler == DLSS || (frames && upscaler != OWN)
+}
+
+/// What `requested` can be on a Radeon. The library that runs DLSS there also
+/// answers FSR's and XeSS's calls, so with it loaded DLSS stays until the next
+/// start; without it DLSS waits for one, and the default answers.
+fn on_radeon(requested: u32, state: &crate::ngx_amd::State, dlss: bool) -> u32 {
+    use crate::ngx_amd::State;
+    match (requested, state) {
+        (FSR | XESS, State::Active) if dlss => DLSS,
+        (DLSS, State::NotInstalled | State::NotLoaded | State::Failed(_) | State::Active) if !dlss => DEFAULT,
+        _ => requested,
+    }
+}
+
+#[test]
+fn a_radeon_keeps_the_upscaler_it_started_with() {
+    use crate::ngx_amd::State;
+    let failed = State::Failed(String::new());
+    for (requested, state, taken) in [
+        (FSR, State::Active, DLSS),
+        (XESS, State::Active, DLSS),
+        (DLSS, State::Active, DLSS),
+        (OWN, State::Active, OWN),
+        (DLSS, State::NotLoaded, DEFAULT),
+        (DLSS, State::NotInstalled, DEFAULT),
+        (DLSS, failed, DEFAULT),
+        (FSR, State::NotLoaded, FSR),
+        // Not a Radeon: nothing changes.
+        (DLSS, State::NotRadeon, DLSS),
+        (FSR, State::NotRadeon, FSR),
+    ] {
+        let dlss = matches!(state, State::Active | State::NotRadeon);
+        assert_eq!(on_radeon(requested, &state, dlss), taken, "{requested} {state:?}");
+    }
+    // Loaded, but it has no DLSS for this card.
+    assert_eq!(on_radeon(DLSS, &State::Active, false), DEFAULT);
+    assert_eq!(on_radeon(FSR, &State::Active, false), FSR);
+}
+
+#[test]
+fn a_radeon_loads_dlss_only_when_it_was_chosen() {
+    assert!(chosen(DLSS, false));
+    // Frame generation needs an upscaler, and brings DLSS's with it.
+    assert!(chosen(DEFAULT, true) && chosen(FSR, true));
+    assert!(!chosen(OWN, true));
+    assert!(!chosen(DEFAULT, false) && !chosen(FSR, false) && !chosen(XESS, false));
 }
 
 /// Whether the next frame reset will use an external temporal upscaler.
@@ -321,6 +377,9 @@ pub fn status() -> String {
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
+    }
+    if matches!(asked, FSR | XESS) && crate::ngx_amd::active() && ready(DLSS) {
+        said.push(format!("On Radeon, restart the game to change from DLSS to {}.", name(asked)));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
@@ -761,6 +820,9 @@ pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
 /// Loads NGX's core: from the registry's folders, else by name.
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if let Some(module) = crate::ngx_amd::module() {
+        return Ok((module, "NeuralHub's".to_owned()));
+    }
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
@@ -892,8 +954,10 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
-        return Err("DLSS requires an NVIDIA adapter".to_owned());
+    if !crate::vendor::nvidia()
+        && let Some(why) = crate::ngx_amd::missing()
+    {
+        return Err(why);
     }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;

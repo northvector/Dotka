@@ -517,6 +517,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "dlss") => "DLSS",
         (_, "fsr") => "FSR",
         (_, "xess") => "XeSS",
+        (_, "xemfg") => "XeSS MFG (experimental)",
         (_, "rcas") => "RCAS",
         (_, "cas") => "CAS",
         (_, "nis") => "NIS",

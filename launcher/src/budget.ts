@@ -1,5 +1,6 @@
 import { allowsNative, defaultUpscalerMode, outputSize } from './controls'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
+import { providers } from './runtimePlan'
 import m from './vram-model.json' with { type: 'json' }
 
 type Segment = { id: string; labelKey: string; gb: number; kind: 'base' | 'feature' | 'experimental' }
@@ -97,11 +98,12 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const nvidia = hw?.vendorId === 0x10de || ['turing', 'ampere', 'ada', 'blackwell'].includes(arch)
   const amd = hw?.vendorId === 0x1002 || arch.startsWith('rdna')
   const enabled = s.upscaler !== 'off'
-  const dlss = nvidia && ['dlss', 'default'].includes(s.upscaler)
+  const dlss = nvidia ? ['dlss', 'default'].includes(s.upscaler)
+    : providers(hw, s.upscaler, s.frameGenerator, s.frameGeneration).upscaler === 'dlss'
   const rr = dlss && s.rayReconstruction === 'on'
   const scales: Record<string, number[]> = m.scales
   // Match the mode selector without changing the saved preference or observation signature.
-  const mode = s.upscalerMode === 'native' && !allowsNative(s.console, s.resolution, s.upscaler, nvidia, hw)
+  const mode = s.upscalerMode === 'native' && !allowsNative(s.console, s.resolution, dlss ? 'dlss' : s.upscaler, dlss, hw)
     ? 'quality' : s.upscalerMode
   const ratio = Object.hasOwn(scales, mode) ? scales[mode] : []
   const [a, b] = enabled ? ratio : s.scalingMode.split('/').map(Number)
@@ -149,10 +151,12 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
       passes * (m.neural_base + round(m.neural_rate * (work / m.output_pixels))) + ping, 'experimental')
   }
   // An imported DLSS preference falls back to FSR without changing the saved signature.
-  const fallback = !nvidia && s.frameGenerator === 'dlss'
-  const multiplier = fallback && ['3x', '4x'].includes(s.frameGeneration) ? '2x' : s.frameGeneration
-  const fg = enabled ? m.fg[['2x', '3x', '4x'].indexOf(multiplier)] : 0
-  const alternate = fallback || ['fsr', 'xess'].includes(s.frameGenerator)
+  const fallback = !nvidia && !dlss && s.frameGenerator === 'dlss'
+  const multiplier = fallback && ['3x', '4x', '5x', '6x'].includes(s.frameGeneration) ? '2x' : s.frameGeneration
+  // Conservative extrapolation until 5x/6x have measured memory profiles.
+  const count = ['2x', '3x', '4x', '5x', '6x'].indexOf(multiplier)
+  const fg = enabled && count >= 0 ? (count < 3 ? m.fg[count] : Math.ceil(m.fg[2] * (count + 1) / 3)) : 0
+  const alternate = fallback || ['fsr', 'xess', 'xemfg'].includes(s.frameGenerator)
   if (fg) add('frame_generation', 'Frame generation', fg + (alternate ? m.alternate_generator : 0) + extra, 'feature')
   if (nvidia && enabled && s.frameWarp === 'on' && (!fg || !alternate)) {
     add('frame_warp', 'Reflex Frame Warp',

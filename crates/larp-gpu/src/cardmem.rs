@@ -147,7 +147,7 @@ fn configured_fg_headroom() -> u64 {
     if let Some(generated) = TEST_GENERATED_EACH.get() {
         return fg_headroom(generated);
     }
-    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
+    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()).max(crate::xemfg::reserved_generated_each()))
 }
 
 impl Figures {
@@ -858,9 +858,9 @@ impl Look {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
-            let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
+            let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each()).max(crate::xemfg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
-            copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
+            copy_placement_cap(f.budget, upscaler_on() || crate::dlssfg::xess_presents(), features, None)
         };
         let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)

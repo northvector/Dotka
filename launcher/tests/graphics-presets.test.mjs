@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { launcherScript, modules, statements } from './launcher-source.mjs'
+import { launcherScript, modules, statements, withDlss } from './launcher-source.mjs'
 import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
@@ -38,7 +38,7 @@ function fixture(arch = 'ampere') {
     refreshSettingsViewPreservingFocus() {}, saveConfig: async () => {},
     flushSettingWrites() { app.writes.push(app.pendingSettingWrites); app.pendingSettingWrites = {} },
   }
-  runInNewContext(script, app)
+  runInNewContext(script, withDlss(app))
   return app
 }
 
@@ -202,7 +202,7 @@ test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps
   assert.equal(app.settingValue('frame_generator'), 'default')
   assert.equal(app.isTitleModified('frame_generator'), true)
   const options = app.frameGenerationOptions()
-  assert.deepEqual(options.filter(o => o.disabled).map(o => o.value), ['3x', '4x'])
+  assert.deepEqual(options.filter(o => o.disabled).map(o => o.value), ['3x', '4x', '5x', '6x'])
   const render = (key, choices) => app.renderSegmentedHtml('setting', key, app.settingValue(key), choices)
   assert.match(render('frame_generation', options), /data-seg-value="2x"\s+aria-checked="true"/)
   assert.match(render('frame_generator', segmentedTitleControls.frame_generator), /data-seg-value="default"\s+aria-checked="true"/)
@@ -309,7 +309,7 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   Object.assign(app.hardware, { displayWidth, displayHeight })
   const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
   assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])
-  assert.deepEqual(segmentedTitleControls.frame_generation.map(o => o.value), ['default', '2x', '3x', '4x'])
+  assert.deepEqual(segmentedTitleControls.frame_generation.map(o => o.value), ['default', '2x', '3x', '4x', '5x', '6x'])
   assert.deepEqual(segmentedTitleControls.frame_rate.map(o => o.value), ['default', '20', '30', '40', '60', '120'])
   app.hardware.vramBytes = 11.49 * 2 ** 30
   assert.doesNotMatch(app.renderConsoleProfileControl(), /data-seg-value="ps5-pro"[^>]*disabled/)

@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import * as controls from '../src/controls.ts'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
@@ -35,7 +35,7 @@ const definitions = [
 function runHandlers(context, ...names) {
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   assert.equal(handlers.length, names.length)
-  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
+  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), withDlss(context))
 }
 
 test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
@@ -370,7 +370,7 @@ test('Clear removes one colliding slot and saves once, preserving unrelated keys
     boot: { singleKeyActions: singles }, bindingsState: { keys: { B: ['R', 'Space', 'Backspace'], X: ['Space'], Horn: ['H'] } },
     drawSettingsTabContent() {}, el() {}, t: String, persistBindings(label) { saves.push(label) },
   }
-  runInNewContext(launcherScript(handlers.map(h => h.getText()).join('\n')), state)
+  runInNewContext(launcherScript(handlers.map(h => h.getText()).join('\n')), withDlss(state))
   assert.equal(state.handleBindingClick({ dataset: { kbRemove: 'B', kbIndex: '1' } }), true)
   assert.deepEqual(structuredClone(state.bindingsState.keys), { B: ['R', 'Backspace'], X: ['Space'], Horn: ['H'] })
   state.capturingBind = { action: 'Horn', index: null }
@@ -396,7 +396,7 @@ function resetFixture() {
     confirmSection: async () => false, saveConfig: () => calls.push('config'),
     flushSettingWrites: () => calls.push({ ...state.pendingSettingWrites }), drawSettingsTabContent() {},
   }
-  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), withDlss(state))
   return { state, calls, changed: () => [...state.changedSettings(settingsSections(definitions))].sort() }
 }
 
@@ -554,7 +554,7 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
     document: { documentElement: {}, activeElement: { closest: () => rows[0] }, querySelectorAll: () => rows },
     stepRow: row => calls.push('step ' + row.name), showRow() {},
   }
-  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), withDlss(state))
   const event = { target: { closest: () => null }, preventDefault() {} }
   for (const modifier of ['ctrlKey', 'altKey', 'metaKey', 'shiftKey']) {
     for (const key of ['r', 'ArrowRight', 'ArrowDown', 'q', 'e']) {
@@ -578,7 +578,7 @@ function enterRow(buttons, list, { querySelector, repeat = false } = {}) {
     querySelectorAll: selector => selector === '[role=radio], .theme-chip' ? buttons : [],
   }
   const app = { document: { activeElement: row, querySelectorAll: () => [row] }, HTMLInputElement: class {} }
-  runInNewContext(launcherScript(source), app)
+  runInNewContext(launcherScript(source), withDlss(app))
   app.rowShortcut({ target: row, key: 'Enter', repeat, preventDefault() {} })
 }
 
@@ -665,7 +665,7 @@ test('removing a focused F10 override selects Rain fix even after hovering anoth
   const host = { contains: () => true, querySelector: () => ({ dataset: { rowKey: 'gameLanguage' } }) }
   const rain = { focus() { document.activeElement = rain } }
   const s = { document, el: id => id === 'row-rainFix' ? rain : null, replaceContent() { document.activeElement = document.body } }
-  runInNewContext(launcherScript(fn.getText()), s)
+  runInNewContext(launcherScript(fn.getText()), withDlss(s))
   assert.equal(s.replaceSettingsRows(host, {}, 'category-game'), rain)
   assert.equal(document.activeElement, rain)
 })
@@ -682,7 +682,7 @@ test('setting announcements include just the label and value while the visible d
     settingCopy: { rain_fix: { description: 'Override active.' } }, getFieldDimState: () => ({}),
     t: String, tx: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
   }
-  runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), s)
+  runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), withDlss(s))
   const row = { dataset: { rowKey: 'rain_fix' }, classList: { add() {}, contains: () => false },
     querySelector: selector => selector === '.setting-label' ? { textContent: 'Rain fix override (F10)' } : null,
     querySelectorAll: () => [] }
@@ -728,7 +728,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
     t: String, esc: String, tx: String,
     defaultText: () => 'Auto', choices: () => [{ textContent: 'FSR' }], checked: () => true,
   }
-  runInNewContext(launcherScript(fns.map(node => node.getText().replace(/^export /, '')).join('\n')), s)
+  runInNewContext(launcherScript(fns.map(node => node.getText().replace(/^export /, '')).join('\n')), withDlss(s))
   const makeRow = () => ({
     dataset: { rowKey: 'frame_generator' },
     classList: { add() {}, contains: () => false },
@@ -762,7 +762,7 @@ test('renderInspectorNotes shows frame generation warnings and runtime callouts 
     runtimeNote: () => '<div class="quick-runtime">Installing Streamline</div>',
     renderDlssRuntimeCallouts: () => '<div class="callout">Install XeSS</div>',
   }
-  runInNewContext(launcherScript(fn.getText()), s)
+  runInNewContext(launcherScript(fn.getText()), withDlss(s))
   const host = { querySelector: () => null }
   const graphics = s.renderInspectorNotes(false, host)
   assert.match(graphics, /openNR paused/)

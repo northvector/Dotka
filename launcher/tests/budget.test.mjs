@@ -5,11 +5,11 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { fitBadges, outputSize } from '../src/controls.ts'
-import { launcherScript, modules, statements } from './launcher-source.mjs'
+import { launcherScript, modules, statements, withDlss } from './launcher-source.mjs'
 
 registerHooks({
   resolve(specifier, context, next) {
-    return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
+    return next(['./controls', './runtimePlan'].includes(specifier) ? specifier + '.ts' : specifier, context)
   },
 })
 const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice, int8Advice, suggestInt8 } = await import('../src/budget.ts')
@@ -26,7 +26,7 @@ const stacked = {
 
 for (const c of cases) {
   test('Shared GPU case - ' + c.name, () => {
-    const hw = { driverVersion: '1.0', gpu: c.gpu, arch: c.arch, vramBytes: c.gb * 2 ** 30 }
+    const hw = { driverVersion: '1.0', gpu: c.gpu, arch: c.arch, radeonDlss: c.radeonDlss, vramBytes: c.gb * 2 ** 30 }
     const cfg = config(c.launch)
     const observation = c.observed && { schema: 1, gpu: c.gpu, driverVersion: '1.0', windows: 3, medianBudgetMb: c.observed }
     const fit = evaluateConfigFit(hw, cfg, c.settings, observation)
@@ -185,7 +185,7 @@ function fixture() {
     getLanguage: () => 'en', updateQuickGraphics() {}, saveConfig: async () => {},
     flushSettingWrites() { app.writes.push(app.pendingSettingWrites); app.pendingSettingWrites = {} },
   }
-  runInNewContext(script, app)
+  runInNewContext(script, withDlss(app))
   return app
 }
 

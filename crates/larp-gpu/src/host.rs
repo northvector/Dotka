@@ -4019,6 +4019,10 @@ type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
 fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+    if usage == HostUse::Gameplay {
+        // It hooks DXGI and D3D12, so it goes before the first of either.
+        crate::xemfg::prepare();
+    }
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();
@@ -4423,16 +4427,23 @@ fn create(
         if let Some(max) = wave {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
-        if policy.vendor == crate::vendor::Vendor::Nvidia {
-            let xess_fg = crate::xefg::on();
-            let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
+        // These present themselves and leave Streamline out.
+        let xess_fg = crate::xefg::on() || crate::xemfg::requested();
+        let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
+        if usage == HostUse::Gameplay {
+            // Before NGX and Streamline, which it answers on a Radeon.
+            crate::ngx_amd::load(crate::dlss::chosen_at_start(), requested && !xess_fg);
+        }
+        if crate::vendor::nvidia() || crate::ngx_amd::active() {
             if usage.needs_streamline(xess_fg, requested) {
                 crate::streamline::init(&device);
             } else if usage == HostUse::Gameplay && !xess_fg {
                 crate::streamline::skip_for_fg_off();
             }
             #[cfg(feature = "aftermath")]
-            crate::aftermath::initialize(&device);
+            if crate::vendor::nvidia() {
+                crate::aftermath::initialize(&device);
+            }
         }
         // Keep preparation and warmup at driver defaults. See apply_background_mode.
         let messages = debug
@@ -21468,7 +21479,7 @@ pub(crate) fn swap_chain_buffers() -> u32 {
 }
 
 fn frame_generation_off() -> bool {
-    frame_generation_off_for(crate::dlssfg::generator_effective(), crate::xefg::presents())
+    frame_generation_off_for(crate::dlssfg::generator_effective(), crate::dlssfg::xess_presents())
 }
 
 fn frame_generation_off_for(layer_effective: bool, xess_presents: bool) -> bool {
@@ -22623,7 +22634,7 @@ impl Host {
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let direct_warped = if sl_warped.is_none() && !crate::dlssfg::xess_presents() && crate::framewarp::active() {
                 let inputs = crate::dlssfg::take_for_framewarp();
                 crate::framewarp::direct_inputs(drawn, inputs).and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();

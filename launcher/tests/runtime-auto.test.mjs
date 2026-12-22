@@ -4,7 +4,7 @@ import { Script } from 'node:vm'
 import ts from 'typescript'
 import { runtimeHighlights, segmentedTitleControls } from '../src/controls.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 
 // Exercise the real plan, scheduler, status/install IPC handlers and Play path.
 // No launcher, network, file writes or wall-clock timers are used.
@@ -74,7 +74,7 @@ function fixture(missing = ['streamline']) {
       assert.equal(s.runtimeBusy, false)
     },
   }
-  script.runInNewContext(s)
+  script.runInNewContext(withDlss(s))
   s.runtimeAuto = s.createRuntimeAuto()
   s.start = async () => { s.runtimeAuto.start(Promise.resolve()); await tick() }
   s.ids = trigger => Array.from(s.automaticRuntimeIds(trigger, s, s.selectedRuntimes().pending))

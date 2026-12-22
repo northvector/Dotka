@@ -275,7 +275,7 @@ pub(crate) fn most() -> u32 {
     MOST.load(Relaxed)
 }
 
-fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
+pub(crate) fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(p) = std::env::var("LARP_XESS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {

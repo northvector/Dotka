@@ -55,6 +55,7 @@ impl<'a> FrameGenChoice<'a> {
             Some("1" | "dlss") => Some("dlss"),
             Some("2" | "fsr") => Some("fsr"),
             Some("xess") => Some("xess"),
+            Some("4" | "xemfg") => Some("xemfg"),
             _ => None,
         }
         .or_else(|| saved("frame_generator"))
@@ -64,6 +65,8 @@ impl<'a> FrameGenChoice<'a> {
             Some("1" | "2" | "2x") => Some("2x"),
             Some("3" | "3x") => Some("3x"),
             Some("4" | "4x") => Some("4x"),
+            Some("5" | "5x") => Some("5x"),
+            Some("6" | "6x") => Some("6x"),
             _ => None,
         }
         .or_else(|| saved("frame_generation"))
@@ -105,6 +108,9 @@ pub(super) fn dlss_fg_runtime(
     choice: FrameGenChoice<'_>,
     nvidia_arch: impl FnOnce() -> Option<String>,
 ) -> DlssFg {
+    if choice.generator == "xemfg" {
+        return if matches!(choice.multiplier, "2x" | "3x" | "4x" | "5x" | "6x") { DlssFg::Unlocker } else { DlssFg::NoPlugin };
+    }
     let int8 = launch.dlss_int8 != "off";
     // XeSS replaces the swap chain at startup and leaves Streamline out.
     if !streamline_present || choice.xess.is_some() || !(int8 || launch.use_mfg_unlocker) {

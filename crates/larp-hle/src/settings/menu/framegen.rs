@@ -86,21 +86,21 @@ fn choice(s: &State) -> Option<Choice> {
 
 /// The generator this session uses for `c`.
 fn in_session(live: &Live, c: Choice) -> Option<Backend> {
-    if live.xess_presents() {
-        return Some(Backend::Xess);
+    if let Some(presenter) = live.presenter() {
+        return Some(presenter);
     }
     match c.saved {
-        // XeSS waits for the next start. Until then the one before goes on.
-        Some(Backend::Xess) => c.run.or(live.auto),
+        // Both wait for the next start. Until then the one before goes on.
+        Some(Backend::Xess | Backend::Xemfg) => c.run.or(live.auto),
         saved => saved.or(live.auto),
     }
 }
 
 fn generator(live: &Live, c: Choice) -> Report {
     let Some(backend) = c.saved else {
-        if live.xess_presents() && c.run.is_some() {
-            let text = "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.";
-            return Report::blocked("Restart required", "After a restart", text.into());
+        if let Some(presenter) = live.presenter() && c.run.is_some() {
+            let text = format!("{} stays on until you restart the game. Auto then picks DLSS or FSR.", presenter.name());
+            return Report::blocked("Restart required", "After a restart", text);
         }
         return if live.auto.is_none() { none(live) } else { loaded(live, c) };
     };
@@ -154,6 +154,7 @@ fn limit(live: &Live, c: Choice) -> Report {
     let why = match (backend, live.dlss_stack) {
         (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
+        (Backend::Xemfg, _) => format!("Experimental XeSS MFG supports up to {most}x."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
         }
@@ -187,10 +188,13 @@ fn reason(backend: Backend, why: Blocked) -> String {
             "{name} was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS \
              INT8 in the launcher, then restart the game."
         ),
+        Blocked::NotInstalled if backend == Backend::Xemfg => {
+            "XeSS MFG needs XeSS and MFG Unlocker. Install both under System in the launcher, then restart the game.".into()
+        }
         Blocked::NotInstalled => {
             format!("{name} frame generation is not installed. Install it under System in the launcher, then restart the game.")
         }
-        Blocked::RequiresNvidia => format!("{name} needs an NVIDIA RTX GPU."),
+        Blocked::RequiresNvidia => format!("{name} needs an NVIDIA RTX GPU, or a Radeon GPU with NeuralHub installed."),
         Blocked::Stopped => format!("{name} stopped after repeated errors. Restart the game to try it again."),
         Blocked::NoUpscaler => "Turn on DLSS, FSR or XeSS upscaling, then restart the game.".into(),
         Blocked::GameBuild => "Frame generation does not support this game build.".into(),
@@ -201,15 +205,14 @@ fn reason(backend: Backend, why: Blocked) -> String {
 fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
     let tag = match why {
         Blocked::NotInstalled => "Not installed",
-        Blocked::RequiresNvidia => "NVIDIA only",
         _ if why.restart() => "Restart required",
         _ => "Unavailable",
     };
     let applies = if why.restart() { "After a restart" } else { "Not in this session" };
     // What still works without leaving the game.
     let instead = match live.running {
-        // Only a switch to or from XeSS leaves the generator before it on.
-        Some((running, _)) if running != backend && [running, backend].contains(&Backend::Xess) => format!(" Until then, {} keeps running.", running.name()),
+        // Only a switch to or from XeSS or XeSS MFG leaves the generator before it on.
+        Some((running, _)) if running != backend && [running, backend].iter().any(|b| matches!(b, Backend::Xess | Backend::Xemfg)) => format!(" Until then, {} keeps running.", running.name()),
         _ => live.ready().find(|&b| b != backend)
             .map_or_else(String::new, |b| format!(" To use frame generation now, pick {}.", b.name())),
     };
@@ -224,7 +227,7 @@ mod tests {
     const FOUR: Cap = Cap { most: 4, known: true };
 
     fn session(dlss: Result<Cap, Blocked>, fsr: Result<Cap, Blocked>, xess: Result<Cap, Blocked>) -> Live {
-        let generators = [dlss, fsr, xess];
+        let generators = [dlss, fsr, xess, Err(Blocked::Startup)];
         let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter()
             .find(|&b| generators[b as usize].is_ok());
         Live { generators, auto, upscaling: true, ..Live::default() }
@@ -264,7 +267,7 @@ mod tests {
             (Blocked::NeedsUnlock, "Restart required", "in the launcher"),
             (Blocked::Stopped, "Restart required", "errors"),
             (Blocked::NotInstalled, "Not installed", "Install it"),
-            (Blocked::RequiresNvidia, "NVIDIA only", "NVIDIA RTX"),
+            (Blocked::RequiresNvidia, "Unavailable", "NeuralHub"),
             (Blocked::NoUpscaler, "Unavailable", "upscaling"),
             (Blocked::GameBuild, "Unavailable", "game build"),
             (Blocked::Unsupported("Update the driver."), "Unavailable", "Update the driver."),
@@ -376,6 +379,30 @@ mod tests {
         for rate in 2..=4 {
             let report = multiplier(&live, pick(rate, Some(Backend::Xess)));
             assert_eq!(report.tag.as_deref(), (rate > 2).then_some("2x maximum"));
+        }
+    }
+
+    #[test]
+    fn xess_mfg_comes_and_goes_with_a_start() {
+        let mut live = session(Ok(FOUR), Ok(TWO), Err(Blocked::Startup));
+        live.running = Some((Backend::Dlss, 4));
+        let c = Choice { rate: 6, saved: Some(Backend::Xemfg), run: Some(Backend::Dlss) };
+        let row = generator(&live, c);
+        assert_eq!(row.tag.as_deref(), Some("Restart required"));
+        assert!(row.notice.unwrap().ends_with("Until then, DLSS keeps running."));
+        live.generators[Backend::Xemfg as usize] = Err(Blocked::NotInstalled);
+        assert!(generator(&live, c).notice.unwrap().contains("XeSS and MFG Unlocker"));
+
+        let out = Err(Blocked::XessChosen);
+        let mut live = session(out, out, Err(Blocked::Startup));
+        live.generators[Backend::Xemfg as usize] = Ok(Cap { most: 6, known: true });
+        live.auto = Some(Backend::Xemfg);
+        for rate in 2..=6 {
+            assert_eq!(multiplier(&live, pick(rate, Some(Backend::Xemfg))), Report::default());
+        }
+        for saved in [Some(Backend::Dlss), Some(Backend::Xess), None] {
+            let report = generator(&live, Choice { rate: 2, saved, run: Some(Backend::Xemfg) });
+            assert_eq!(report.tag.as_deref(), Some("Restart required"));
         }
     }
 

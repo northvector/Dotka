@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
-import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
+import { frameGenProvider, launchHook, providers, runtimePlan, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -80,6 +80,25 @@ test('only recommend packages needed by the selected GPU and features', () => {
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')
+})
+test('Radeon runs DLSS only with NeuralHub and only when it is chosen', () => {
+  const radeon = { vendorId: 0x1002, arch: 'rdna4', radeonDlss: true }
+  const answers = (upscaler, generator, generation, gpu = radeon) => Object.values(providers(gpu, upscaler, generator, generation))
+  assert.deepEqual(answers('default', 'default', '2x'), ['fsr', 'fsr'])
+  assert.deepEqual(answers('dlss', 'default', '2x'), ['dlss', 'dlss'])
+  assert.deepEqual(answers('dlss', 'fsr', '2x'), ['dlss', 'fsr'])
+  // DLSS frame generation brings the upscaler with it, but not while it is off.
+  assert.deepEqual(answers('fsr', 'dlss', '4x'), ['dlss', 'dlss'])
+  assert.deepEqual(answers('default', 'dlss', 'off'), ['fsr', 'fsr'])
+  assert.deepEqual(answers('off', 'dlss', '2x'), ['off', 'fsr'])
+  // Without NeuralHub, or with the flag on another card, nothing changes.
+  assert.deepEqual(answers('dlss', 'dlss', '2x', { vendorId: 0x1002 }), ['fsr', 'fsr'])
+  assert.deepEqual(answers('dlss', 'dlss', '2x', { vendorId: 0x8086, radeonDlss: true }), ['fsr', 'fsr'])
+
+  const plan = overrides => runtimePlan(packages, radeon, { ...settings, ...overrides }).recommended.map(p => p.id)
+  assert.deepEqual(plan({}), ['agility', 'sdl', 'fsr'])
+  assert.deepEqual(plan({ upscaler: 'dlss', rr: 'on', generator: 'dlss', generation: '4x', unlocker: true, frameWarp: 'on' }),
+    ['agility', 'sdl', 'dlss', 'dlss-rr', 'streamline'])
 })
 test('DLSS providers and openNR warnings track the selected generation path, including Auto', () => {
   for (const [arch, int8, two, multi] of [

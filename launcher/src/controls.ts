@@ -784,12 +784,15 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
+    { value: '6x', label: '6×' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'xemfg', label: 'XeSS MFG (experimental)' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },

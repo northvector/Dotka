@@ -1118,3 +1118,20 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
 }
+
+#[test]
+fn xess_mfg_gets_the_unlocker_on_every_gpu() {
+    let launch = config::LaunchOptions { dlss_int8: "m-int8".into(), use_mfg_unlocker: false, ..Default::default() };
+    for (rate, runtime) in [("off", DlssFg::NoPlugin), ("2x", DlssFg::Unlocker), ("6x", DlssFg::Unlocker)] {
+        let saved = Values::from([
+            ("frame_generator".to_owned(), "xemfg".to_owned()),
+            ("frame_generation".to_owned(), rate.to_owned()),
+        ]);
+        for arch in [None, Some("turing"), Some("blackwell")] {
+            let choice = FrameGenChoice::resolve(|_| None, &saved);
+            assert!(!choice.starts_dlss());
+            // Streamline is not part of it.
+            assert!(dlss_fg_runtime(&launch, false, choice, || arch.map(str::to_owned)) == runtime, "{rate} {arch:?}");
+        }
+    }
+}

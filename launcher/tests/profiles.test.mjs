@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && [
   'profileLabel', 'profileEditBlocked', 'profileError', 'isBusyProcess', 'editProfile', 'runProfileAction',
@@ -32,7 +32,7 @@ function fixture() {
       if (command === 'edit_profile') return [{ ...args.config, activeProfile: args.action.name }, {}]
     },
   }
-  runInNewContext(script, app)
+  runInNewContext(script, withDlss(app))
   return app
 }
 

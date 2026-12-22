@@ -753,7 +753,7 @@ pub(crate) extern "system" fn wait(
         let interval = timer.interval;
         let generating = kind == FLIP && generation_owns_flip(
             crate::dlssfg::generator_effective(),
-            crate::xefg::presents(),
+            crate::dlssfg::xess_presents(),
             crate::dlssfg::OBSERVED.generating(),
         );
         let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {

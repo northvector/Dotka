@@ -257,7 +257,7 @@ fn current_state() -> WarpState {
     if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
         return reason;
     }
-    if crate::xefg::presents() {
+    if crate::dlssfg::xess_presents() {
         return WarpState::BlockedByFg;
     }
     WarpState::from_u8(STATE.load(Ordering::Relaxed))

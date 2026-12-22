@@ -102,6 +102,9 @@ use live::Refusal;
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 
+/// The most that can be asked for: XeSS MFG's 6x ([`crate::xemfg`]).
+const MOST_ASKED: u32 = 5;
+
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -153,13 +156,18 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 0 the default.
+/// 4 XeSS MFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// Settings are loaded before the gameplay device is created. Only Auto
 /// and DLSS can use Streamline for the initial frame generation request.
 pub(crate) fn dlss_asked_at_start() -> bool {
     ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
+
+/// Frame generation is on and DLSS's was picked, not left to the default.
+pub(crate) fn dlss_chosen() -> bool {
+    ASKED.load(Relaxed) != 0 && ASKED_GENERATOR.load(Relaxed) == 1
 }
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -272,17 +280,18 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(count.min(MOST_ASKED), Relaxed);
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
-/// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 XeSS MFG; `None`: the default,
+/// DLSS where it can generate, else FSR), from any thread at any time; taken at the
+/// title's next present (XeSS is picked up at startup by [`crate::xefg`], XeSS MFG
+/// by [`crate::xemfg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=3)) => n,
+            Some(n @ (1..=4)) => n,
             _ => 0,
         },
         Relaxed,
@@ -290,23 +299,44 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// (`3`) and `frame_generation` is non-zero, held to Intel's 4x, else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
-    let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    match ASKED.load(Relaxed) {
+        0 => 0,
+        generated => generated.min(MOST_GENERATED) + 1,
+    }
 }
 
-/// XeSS presents in this run. The swap chain settles that when it is made.
+/// The multiplier (`2..=6`) asked for with `frame_generator = xemfg`, else `0`.
+pub(crate) fn asked_xemfg_multiplier() -> u32 {
+    match ASKED.load(Relaxed) {
+        generated @ 1.. if xemfg_asked() => generated + 1,
+        _ => 0,
+    }
+}
+
+/// Another swap chain than the layer's or Streamline's presents in this run: Intel's, or MFG Unlocker's.
+/// The start settles which.
 pub fn xess_presents() -> bool {
-    crate::xefg::presents()
+    crate::xefg::presents() || crate::xemfg::loaded()
+}
+
+/// The pictures such a swap chain shows for each of the title's frames, while it generates.
+pub(crate) fn xess_shows() -> Option<u32> {
+    crate::xefg::status().map(|(_, shown)| shown).or_else(crate::xemfg::observed_multiplier)
 }
 
 /// XeSS is the generator asked for, whether or not it could start.
 pub fn xess_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == 3
+}
+
+/// The same for XeSS MFG.
+pub fn xemfg_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 4
 }
 
 fn unavailable_status(why: &str) -> String {
@@ -334,9 +364,16 @@ pub fn status() -> String {
             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
         };
     }
+    // While it is loaded it generates whatever is picked meanwhile.
+    if crate::xemfg::loaded() || (xemfg_asked() && crate::xemfg::requested()) {
+        return crate::xemfg::status();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if xemfg_asked() {
+        return "XeSS MFG starts with the game. Restart the game to use it.".to_owned();
     }
     if ASKED_GENERATOR.load(Relaxed) == 3 {
         return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
@@ -381,11 +418,11 @@ pub(crate) fn asked() -> u32 {
 }
 
 /// The generator asked for, and the count asked for within what it offers.
-/// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
-/// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
-/// own generators never stand in for it.
+/// For XeSS and XeSS MFG, 0 (FSR's, which turns the layer's generation off):
+/// those present themselves (`crate::xefg`, `crate::xemfg`), are taken at
+/// startup, and the layer's own generators never stand in for them.
 fn wanted() -> (Generator, u32) {
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    if matches!(ASKED_GENERATOR.load(Relaxed), 3 | 4) || crate::xemfg::loaded() {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
@@ -535,6 +572,12 @@ fn available_dlss() -> Result<u32, Refusal> {
 /// The most frames FSR generates to one of the title's, or why it is not
 /// there: AMD's runtime, and a version of its frame generation for the card.
 fn available_fsr() -> Result<u32, Refusal> {
+    if crate::ngx_amd::frames() {
+        return Err(Refusal {
+            blocked: Blocked::Startup,
+            why: "DLSS frame generation was chosen at the start, and on Radeon it answers FSR's calls as well".to_owned(),
+        });
+    }
     crate::ffx::prepare().map_err(|why| Refusal {
         blocked: Blocked::NotInstalled,
         why: format!("AMD's FidelityFX runtime is not there: {why}"),

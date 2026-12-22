@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { launcherScript, modules, statements } from './launcher-source.mjs'
+import { launcherScript, modules, statements, withDlss } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
   launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
@@ -165,7 +165,7 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
     config: { launch: {} }, definitions: new Map(),
     settingValue: key => values[key], hdrSliderFields, renderChoices, t,
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(context))
   for (const nvidia of [false, true]) {
     context.isNvidiaGpu = () => nvidia
     for (const up of ['fsr', 'default', 'off', 'xess']) {
@@ -260,7 +260,7 @@ test('localized Auto selection follows profile changes without overwriting the s
     allowsNative, defaultUpscalerMode, renderDimensions, saveConfig: async () => {},
     refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
   }
-  runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), withDlss(state))
   assert.equal(languages.length, 13)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
@@ -306,7 +306,7 @@ test('texture controls explain defaults and retain numeric values in every langu
     titleSwitchOff, segmentedTitleControls, friendlyDescriptions, decorationResolution, hdrSliderFields,
     t, esc, tx: (...args) => esc(t(...args)),
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(state))
   const enter = (field, value) => state.handleLaunchInput(Object.assign(new state.HTMLInputElement(), {
     type: 'number', value, valueAsNumber: value === '' ? NaN : Number(value), reportValidity: () => true,
   }), field.key)
@@ -359,7 +359,7 @@ test('rendering thread choices save numeric overrides and return to Auto', async
     isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
     saveConfig: async () => {},
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(state))
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     for (const value of ['5', '6', '7', '8', '0']) {
@@ -393,7 +393,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
     saveConfig: async text => { notice = text },
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(state))
   const render = key => state.renderLaunchFieldRow(field(key))
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
@@ -490,7 +490,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
     titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, TITLE_CASE: {}, icons: {},
     t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(state))
   const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
   for (const code of languages) {
     await setLanguage(code, null)
@@ -524,7 +524,7 @@ test('the shared shell keeps preparation results and cancellation available duri
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'launchNotices')
   const state = { tx: esc, icons: {}, updateMenu: () => '' }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
-  runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n' + bar.getText()), state)
+  runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n' + bar.getText()), withDlss(state))
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
@@ -571,7 +571,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
   const notice = {}, progress = {}, percent = {}
   const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent, 'shader-c-translated': {} }
   const state = { process: { active: true, kind: 'shaders' }, ShaderStats, el: id => elements[id], t, getLanguage }
-  runInNewContext(launcherScript(functions.map(fn => fn.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(fn => fn.getText()).join('\n')), withDlss(state))
   state.resetLiveMetrics('shaders')
   const log = text => state.ingestLogMetrics({ source: 'stdout', text })
   log('PROGRESS 2/5')
@@ -795,7 +795,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     },
     async changePath(key, path) { calls.push([key, path]) },
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText().replace(/^export /, '')).join('\n')), withDlss(state))
   const show = startupError => {
     const { text, actions } = state.refineFailureNotice({ startupError, message: 'original diagnostic' })
     state.setNotice(text, true, actions)
@@ -923,7 +923,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
     t, launchFields, defaultUpscalerMode, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
     setupChecks: [{ title: 'Pagefile', fix: true }], isBulkSetupFix: () => true, settingValue: () => 'default',
   }
-  runInNewContext(launcherScript(refine.getText()), state)
+  runInNewContext(launcherScript(refine.getText()), withDlss(state))
   const notice = (message, kind = 'play') => state.refineFailureNotice({ kind, message, startupError: null })
   const prefix = 'GPU failure (0x887A0005). '
   const hung = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
@@ -1020,7 +1020,7 @@ function keyboardFixture() {
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
-  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), withDlss(state))
   return state
 }
 
@@ -1351,7 +1351,7 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
     config: { activeProfile: 'Default', profiles: { 'Profile 1': {}, 'A <B> & "C"': {} } },
     esc, t, tx: (...args) => esc(t(...args)), icons: {},
   }
-  runInNewContext(launcherScript(handlers.map(node => node.getText()).join('\n')), state)
+  runInNewContext(launcherScript(handlers.map(node => node.getText()).join('\n')), withDlss(state))
   const source = read('../src/profiles.ts')
   const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
   keys.push('Manage profiles', 'Choose the settings to use next time you play.')

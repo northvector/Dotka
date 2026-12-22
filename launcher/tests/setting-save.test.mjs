@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
@@ -43,7 +43,7 @@ function launcher(hardware, saved) {
       setTimeout(callback) { state.timer = callback },
     },
   }
-  script.runInContext(createContext(state))
+  script.runInContext(createContext(withDlss(state)))
   return state
 }
 
@@ -574,4 +574,42 @@ test('Neural Rendering live tuning controls expose passes, style, strength, deta
     assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
     assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
   }
+})
+
+test('experimental XeMFG offers 2x through 6x and leaving it clears unsupported rates', () => {
+  for (const gpu of [amd, intel, nvidia]) {
+    const app = launcher(gpu, { frame_generator: 'xemfg', frame_generation: '6x' })
+    for (const rate of ['2x', '3x', '4x', '5x', '6x']) {
+      assert.ok(!app.frameGenerationOptions().find(opt => opt.value === rate).disabled)
+    }
+    app.saveTitleSetting('frame_generator', 'dlss')
+    assert.equal(app.settingValue('frame_generation'), '2x')
+    assert.equal(app.frameGenerationOptions().find(opt => opt.value === '6x').disabled, true)
+  }
+})
+
+test('Radeon offers DLSS, Ray Reconstruction and 4x once NeuralHub is found', () => {
+  const radeon = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
+  const app = (saved, hardware = { ...radeon, radeonDlss: true }) => {
+    const state = launcher(hardware, saved)
+    state.config = { launch: { dlssInt8: 'off' } }
+    return state
+  }
+  const four = state => !state.frameGenerationOptions().find(opt => opt.value === '4x').disabled
+  const on = app({ upscaler: 'dlss', frame_generator: 'dlss', frame_generation: '4x' })
+  assert.equal(on.settingValue('frame_generator'), 'dlss')
+  assert.ok(four(on))
+  assert.equal(on.selectedFrameGenProvider(), 'native')
+  for (const key of ['dlssPreset', 'ray_reconstruction']) {
+    assert.equal(on.getFieldDimState(key).disabled, false, key)
+    assert.match(app({}).getFieldDimState(key).offHint, /Turn on/)
+    assert.match(app({ upscaler: 'dlss' }, radeon).getFieldDimState(key).offHint, /NeuralHub/)
+  }
+  // These stay with RTX cards.
+  for (const key of ['dlssInt8', 'useMfgUnlocker', 'frame_warp', 'neural_rendering']) assert.ok(on.getFieldDimState(key).disabled, key)
+  // Auto is still FSR, and an imported DLSS choice without NeuralHub is Auto.
+  assert.ok(!four(app({ frame_generation: '2x' })))
+  assert.equal(app({ frame_generator: 'dlss' }, radeon).settingValue('frame_generator'), 'default')
+  // The rate can be chosen before frame generation is on.
+  assert.ok(four(app({ frame_generator: 'dlss' })))
 })

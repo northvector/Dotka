@@ -1,4 +1,6 @@
 use crate::hardware::{AdditionalAdapter, Hardware, architecture};
+#[path = "../../../../../crates/larp-gpu/src/neuralhub.rs"]
+mod neuralhub;
 #[cfg(test)]
 #[path = "../linux/hardware.rs"]
 mod linux_tests;
@@ -103,6 +105,7 @@ pub fn detect() -> Hardware {
     };
     let mut hw = describe(adapters(), os);
     (hw.display_width, hw.display_height) = primary_display().unzip();
+    hw.radeon_dlss = crate::hardware::radeon_dlss(&hw.arch, neuralhub::find().is_some());
     hw
 }
 
@@ -125,6 +128,7 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         vendor_id: primary.as_ref().map(|card| card.vendor),
         vram_bytes: primary.as_ref().map(|card| card.vram),
         gpu: primary.map(|card| card.gpu),
+        radeon_dlss: false,
         display_width: None,
         display_height: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),

@@ -3,6 +3,7 @@ use std::fs;
 
 pub(super) fn hardware_fixture() -> hardware::Hardware {
     hardware::Hardware {
+        radeon_dlss: false,
         arch: "unknown".into(),
         os: "Test OS".into(),
         driver: Some("UMD 32.0.15.7216".into()),

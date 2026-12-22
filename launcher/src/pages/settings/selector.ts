@@ -2,7 +2,7 @@ import { icons } from '../../controls'
 import { optionAvailable, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
-  el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
+  activeProviders, el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
   selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
@@ -217,12 +217,16 @@ function defaultText(row: HTMLElement, key: string): string {
 function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const info: string[] = []
   const warn: string[] = []
+  const answers = activeProviders()
+  if (key === 'upscaler' && answers.upscaler === 'dlss' && !isNvidiaGpu()) {
+    info.push(t('On Radeon, DLSS runs through NeuralHub and loads with the game. Restart the game after switching to or from it.'))
+  }
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
   if (fg === 'default' || fg === 'off') return { info, warn }
-  const gen = settingValue('frame_generator')
-  const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
-  if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
+  const gen = answers.generator
+  const nonDlss = gen === 'fsr' || gen === 'xess'
+  if (gen === 'fsr') {
     info.push(t('FSR Frame Generation supports 2× only.'))
   } else if (gen === 'xess' && !isIntelGpu()) {
     info.push(t('Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'))
@@ -308,7 +312,7 @@ export function showRow(row?: HTMLElement): void {
     || [...row.querySelectorAll('.kb-pill-key')].map(button => button.textContent).join(' / ')
     || (Object.hasOwn(defaultKeys, key) ? t('Off') : '')
   const label = row.querySelector('.setting-label')?.textContent?.trim() ?? ''
-  const fgNotes = key === 'frame_generator' || key === 'frame_generation' ? frameGeneratorNotes(key) : undefined
+  const fgNotes = ['upscaler', 'frame_generator', 'frame_generation'].includes(key) ? frameGeneratorNotes(key) : undefined
   const summary = value ? label + ' · ' + value : label
   if (announcement.textContent !== summary) announcement.textContent = summary
   info.innerHTML = `<h2>${esc(label)}</h2>

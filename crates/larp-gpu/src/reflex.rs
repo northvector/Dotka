@@ -318,9 +318,14 @@ fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) 
     }
 }
 
+/// Intel's latency library paces the frames, for XeSS or for XeSS MFG.
+fn xell_paces() -> bool {
+    crate::xefg::reserves_latency() || crate::xemfg::loaded()
+}
+
 fn effective_now() -> (u8, bool) {
     let wanted = WANTED.load(Relaxed);
-    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(),
+    effective(wanted, xell_paces(), reflex_with_xefg(),
         wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted())
 }
 
@@ -510,7 +515,7 @@ fn sleep_held() -> bool {
         generating: crate::dlssfg::running().is_some(),
         dlss: crate::streamline::active() && crate::dlssfg::dlss_wanted(),
         fsr: crate::dlssfg::fsr_wanted(),
-        xess: crate::xefg::reserves_latency(),
+        xess: xell_paces(),
     }
     .holds()
 }

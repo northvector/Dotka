@@ -4,20 +4,22 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
+use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_ASKED, MOST_GENERATED, OFFERED, most_now};
+use crate::ngx_amd::State;
 use crate::streamline::{self, Cause};
 
-/// The generators F10 offers. XeSS is not a [`Generator`]: its swap chain
-/// presents instead of the layer's ([`crate::xefg`]).
+/// The generators F10 offers. XeSS and XeSS MFG are no [`Generator`]: their
+/// swap chains present instead of the layer's ([`crate::xefg`], [`crate::xemfg`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Dlss,
     Fsr,
     Xess,
+    Xemfg,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 3] = [Backend::Dlss, Backend::Fsr, Backend::Xess];
+    pub const ALL: [Backend; 4] = [Backend::Dlss, Backend::Fsr, Backend::Xess, Backend::Xemfg];
 
     /// From the setting's number (`frame_generator`).
     pub fn from_setting(value: f64) -> Option<Backend> {
@@ -33,6 +35,7 @@ impl Backend {
             Backend::Dlss => "DLSS",
             Backend::Fsr => "FSR",
             Backend::Xess => "XeSS",
+            Backend::Xemfg => "XeSS MFG",
         }
     }
 }
@@ -78,7 +81,7 @@ impl Observed {
 pub enum Blocked {
     /// It is installed, but only a start can load it.
     Startup,
-    /// XeSS was chosen at startup, which keeps the others out.
+    /// XeSS or XeSS MFG was chosen at startup, which keeps the others out.
     XessChosen,
     /// RTX 20/30 without the unlocker or the INT8 package's hook.
     NeedsUnlock,
@@ -107,7 +110,7 @@ pub(super) struct Refusal {
     pub why: String,
 }
 
-/// The highest rate a generator runs at (2 to 4).
+/// The highest rate a generator runs at (2 to 4, XeSS MFG 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap {
     pub most: u32,
@@ -128,7 +131,7 @@ pub enum DlssStack {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Live {
     /// By [`Backend`].
-    pub generators: [Result<Cap, Blocked>; 3],
+    pub generators: [Result<Cap, Blocked>; 4],
     /// What Auto generates with now.
     pub auto: Option<Backend>,
     pub dlss_stack: DlssStack,
@@ -142,7 +145,7 @@ pub struct Live {
 impl Default for Live {
     fn default() -> Self {
         Live {
-            generators: [Err(Blocked::NoUpscaler); 3],
+            generators: [Err(Blocked::NoUpscaler); 4],
             auto: None,
             dlss_stack: DlssStack::Native,
             running: None,
@@ -156,9 +159,9 @@ impl Live {
         self.generators[backend as usize]
     }
 
-    /// Intel's swap chain presents, so XeSS is the only generator until a restart.
-    pub fn xess_presents(&self) -> bool {
-        self.of(Backend::Xess).is_ok()
+    /// XeSS or XeSS MFG presents, so it is the only generator until a restart.
+    pub fn presenter(&self) -> Option<Backend> {
+        [Backend::Xess, Backend::Xemfg].into_iter().find(|&b| self.of(b).is_ok())
     }
 
     pub fn ready(&self) -> impl Iterator<Item = Backend> + '_ {
@@ -166,17 +169,18 @@ impl Live {
     }
 }
 
+/// How a generator that comes only with a start stands: XeSS or XeSS MFG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Xess {
-    /// With the highest rate Intel's library offers on this GPU.
+    /// With the highest rate it offers on this GPU.
     Presents(u32),
     Failed,
     Idle { installed: bool },
 }
 
 /// `dlss` and `fsr` are the most frames each generates to one of the game's.
-fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: Xess) -> Live {
-    let (dlss, fsr) = if matches!(xess, Xess::Presents(_)) {
+fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: Xess, xemfg: Xess) -> Live {
+    let (dlss, fsr) = if [xess, xemfg].iter().any(|x| matches!(x, Xess::Presents(_))) {
         // Keep a lasting reason, which a restart would not change.
         let out = |blocked: Option<Blocked>| Err(blocked.filter(|b| !b.restart()).unwrap_or(Blocked::XessChosen));
         (out(dlss.err()), out(fsr.err()))
@@ -186,15 +190,20 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
             fsr.map(|most| Cap { most: most + 1, known: true }),
         )
     };
-    let xess = match xess {
-        Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
-        Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
+    let at_start = |state: Xess, failed: &'static str| match state {
+        Xess::Presents(most) => Ok(Cap { most, known: true }),
+        Xess::Failed => Err(Blocked::Unsupported(failed)),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
     };
-    let generators = [dlss, fsr, xess];
-    // The order of `default_generator`, after XeSS when it presents.
-    let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter().find(|&b| generators[b as usize].is_ok());
+    let generators = [
+        dlss,
+        fsr,
+        at_start(xess, "XeSS could not start in this session. The log has the details."),
+        at_start(xemfg, "XeSS MFG could not start in this session. The log has the details."),
+    ];
+    // The order of `default_generator`, after the one that presents itself.
+    let auto = [Backend::Xess, Backend::Xemfg, Backend::Dlss, Backend::Fsr].into_iter().find(|&b| generators[b as usize].is_ok());
     Live { generators, auto, ..Live::default() }
 }
 
@@ -222,10 +231,27 @@ fn dlss_cause(nvidia: bool, xess_chosen: bool, cause: Option<Cause>, hooked: boo
     }
 }
 
+/// The same on a Radeon, where [`crate::ngx_amd`] stands in for the driver.
+fn radeon_cause(state: &State, xess_chosen: bool, cause: Option<Cause>) -> Blocked {
+    match (state, cause) {
+        (State::NotRadeon | State::NotInstalled, _) => Blocked::RequiresNvidia,
+        _ if xess_chosen => Blocked::XessChosen,
+        (State::NotLoaded, _) => Blocked::Startup,
+        (State::Failed(_), _) => dlss_cause(true, false, None, true),
+        // The advice to update NVIDIA's driver is of no use here.
+        (State::Active, Some(Cause::Unsupported(2))) => dlss_cause(true, false, Some(Cause::Other), true),
+        (State::Active, cause) => dlss_cause(true, false, cause, true),
+    }
+}
+
 pub(super) fn dlss_blocked() -> Blocked {
+    let chosen = crate::xefg::on() || crate::xemfg::requested();
+    if !crate::vendor::nvidia() {
+        return radeon_cause(&crate::ngx_amd::state(), chosen, streamline::refused());
+    }
     dlss_cause(
         crate::vendor::nvidia(),
-        crate::xefg::on(),
+        chosen,
         streamline::refused(),
         crate::vendor::blackwell_gpu() || streamline::dlss_fg_unlocker_active(),
     )
@@ -245,12 +271,21 @@ fn offered(generator: Generator) -> Result<u32, Blocked> {
 /// How every generator stands now.
 pub fn live() -> Live {
     let xess = if crate::xefg::presents() {
-        Xess::Presents(crate::xefg::most())
+        Xess::Presents(crate::xefg::most().min(MOST_GENERATED + 1))
     } else if crate::xefg::failed() {
         Xess::Failed
     } else {
         Xess::Idle { installed: crate::xefg::installed() }
     };
+    // A DLL that loaded but gave no answer may have its hooks in: nothing else can run either.
+    let xemfg = if crate::xemfg::failed() {
+        Xess::Failed
+    } else if crate::xemfg::loaded() {
+        Xess::Presents(MOST_ASKED + 1)
+    } else {
+        Xess::Idle { installed: crate::xemfg::installed() }
+    };
+    let own = |found: Result<u32, Blocked>| if crate::xemfg::loaded() { found.and(Err(Blocked::XessChosen)) } else { found };
     let known = DLSS_MOST_SETTLED.load(Relaxed) || streamline::stepped_down_max().is_some();
     Live {
         dlss_stack: if streamline::mfg_unlocker_resident() {
@@ -260,9 +295,9 @@ pub fn live() -> Live {
         } else {
             DlssStack::Native
         },
-        running: OBSERVED.get(),
+        running: crate::xemfg::observed_multiplier().map(|rate| (Backend::Xemfg, rate)).or_else(|| OBSERVED.get()),
         upscaling: crate::dlss::on(),
-        ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), xess)
+        ..assess(own(offered(Generator::Dlss)).map(|most| (most, known)), own(offered(Generator::Fsr)), xess, xemfg)
     }
 }
 
@@ -271,6 +306,10 @@ mod tests {
     use super::*;
 
     const IDLE: Xess = Xess::Idle { installed: true };
+
+    fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: Xess) -> Live {
+        super::assess(dlss, fsr, xess, IDLE)
+    }
 
     #[test]
     fn auto_resolves_only_to_a_generator_that_can_run() {
@@ -312,7 +351,7 @@ mod tests {
     #[test]
     fn xess_is_exclusive_and_loads_only_at_startup() {
         let live = assess(Ok((3, true)), Ok(1), Xess::Presents(2));
-        assert!(live.xess_presents());
+        assert_eq!(live.presenter(), Some(Backend::Xess));
         assert_eq!(live.of(Backend::Dlss), Err(Blocked::XessChosen));
         assert_eq!(live.of(Backend::Fsr), Err(Blocked::XessChosen));
         // A restart would not bring these, so it must not be suggested.
@@ -323,7 +362,22 @@ mod tests {
         assert_eq!(assess(Ok((1, true)), Ok(1), IDLE).of(Backend::Xess), Err(Blocked::Startup));
         let missing = assess(Ok((1, true)), Ok(1), Xess::Idle { installed: false });
         assert_eq!(missing.of(Backend::Xess), Err(Blocked::NotInstalled));
-        assert!(!missing.xess_presents());
+        assert_eq!(missing.presenter(), None);
+    }
+
+    #[test]
+    fn xess_mfg_is_exclusive_too_and_goes_to_6x() {
+        let live = super::assess(Ok((3, true)), Ok(1), IDLE, Xess::Presents(6));
+        assert_eq!((live.presenter(), live.auto), (Some(Backend::Xemfg), Some(Backend::Xemfg)));
+        assert_eq!(live.of(Backend::Xemfg), Ok(Cap { most: 6, known: true }));
+        for backend in [Backend::Dlss, Backend::Fsr] {
+            assert_eq!(live.of(backend), Err(Blocked::XessChosen));
+        }
+        assert_eq!(live.of(Backend::Xess), Err(Blocked::Startup));
+        // One that could not start leaves Auto to the others.
+        let live = super::assess(Ok((3, true)), Ok(1), IDLE, Xess::Failed);
+        assert_eq!((live.presenter(), live.auto), (None, Some(Backend::Dlss)));
+        assert!(matches!(live.of(Backend::Xemfg), Err(Blocked::Unsupported(_))));
     }
 
     #[test]
@@ -345,6 +399,24 @@ mod tests {
                 panic!("{result}")
             };
             assert!(advice.contains(word), "{advice}");
+        }
+    }
+
+    #[test]
+    fn a_radeon_is_told_what_dlss_waits_for() {
+        let files = Some(Cause::Files);
+        for state in [State::NotRadeon, State::NotInstalled] {
+            assert_eq!(radeon_cause(&state, true, files), Blocked::RequiresNvidia);
+        }
+        assert_eq!(radeon_cause(&State::NotLoaded, false, None), Blocked::Startup);
+        assert_eq!(radeon_cause(&State::NotLoaded, true, None), Blocked::XessChosen);
+        assert_eq!(radeon_cause(&State::Active, false, files), Blocked::NotInstalled);
+        assert_eq!(radeon_cause(&State::Active, false, Some(Cause::NotRequested)), Blocked::Startup);
+        // Neither the unlocker nor an NVIDIA driver is the remedy.
+        let failed = State::Failed(String::new());
+        for (state, cause) in [(&State::Active, Some(Cause::Unsupported(6))), (&State::Active, Some(Cause::Unsupported(2))), (&failed, None)] {
+            let Blocked::Unsupported(advice) = radeon_cause(state, false, cause) else { panic!("{state:?}") };
+            assert!(!advice.contains("NVIDIA"), "{advice}");
         }
     }
 
@@ -387,7 +459,7 @@ mod tests {
 
     #[test]
     fn the_settings_numbers_name_the_same_generators() {
-        for (value, backend) in [(1.0, Backend::Dlss), (2.0, Backend::Fsr), (3.0, Backend::Xess)] {
+        for (value, backend) in [(1.0, Backend::Dlss), (2.0, Backend::Fsr), (3.0, Backend::Xess), (4.0, Backend::Xemfg)] {
             assert_eq!(Backend::from_setting(value), Some(backend));
             assert_eq!(backend.setting(), value);
         }

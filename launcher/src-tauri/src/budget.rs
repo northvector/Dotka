@@ -73,6 +73,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
         nvidia,
         amd,
         nvidia_wine: nvidia && cfg!(target_os = "linux"),
+        radeon_dlss: hw.radeon_dlss,
     };
     let c = model.costs(&s, budget, adapter);
     let x = opt.console == "series-x";
@@ -256,6 +257,7 @@ mod tests {
 
     fn adapter(name: &str, memory: f64) -> Hardware {
         Hardware {
+            radeon_dlss: false,
             arch: architecture(Some(name)),
             gpu: Some(name.into()),
             vendor_id: None,
@@ -305,7 +307,8 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/budget-cases.json")).unwrap();
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let hw = adapter(case["gpu"].as_str().unwrap(), case["gb"].as_f64().unwrap());
+            let mut hw = adapter(case["gpu"].as_str().unwrap(), case["gb"].as_f64().unwrap());
+            hw.radeon_dlss = case["radeonDlss"].as_bool().unwrap_or_default();
             let mut config = Config::default();
             config.launch = serde_json::from_value(case["launch"].clone()).unwrap();
             #[cfg(target_os = "linux")]

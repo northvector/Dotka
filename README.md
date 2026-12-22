@@ -139,7 +139,19 @@ With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Seri
 
 **XeSS frame generation** requires **Intel XeSS** from **System → Runtimes**. In **Settings → Graphics**, set **Frame generation** to **2x**, then select **XeSS** under **Frame generation type** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
+**XeSS MFG** (experimental, up to 6×) uses MFG Unlocker with Intel XeSS on NVIDIA, AMD or Intel GPUs. Install both from **System → Runtimes**, turn on DLSS, FSR or XeSS upscaling, then select **XeSS MFG (experimental)** under **Frame generation type** and restart the game. It can't run with DLSS INT8. Restart again to change its rate or switch to another generator. In `settings.ini`, use `frame_generator = xemfg` and `frame_generation = 2x` to `6x`.
+
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
+
+### DLSS on Radeon RX 7000 and 9000 (experimental)
+
+VODKA can run DLSS upscaling, Ray Reconstruction and frame generation up to 4× on RDNA 3 and RDNA 4 cards through [NeuralHub by danielblnc](https://github.com/danielblnc/DLSS-NR-on-AMD/releases). Its license doesn't allow VODKA to include or download it, so install it yourself. It is free for personal use on Windows 11.
+
+1. Install NeuralHub. Don't add its mod loader to VODKA, which loads it on its own.
+2. Restart the launcher. **DLSS** now appears under **Upscaler** and **Frame generation type**. Auto still means FSR.
+3. Choose DLSS and start the game. The launcher installs the DLSS packages it needs.
+
+DLSS loads with the game, so restart after switching to or from it. While it is loaded, FSR and XeSS upscaling and FSR frame generation wait for the next start. NeuralHub's own overlay opens with **End**. RX 6000 cards, Neural Rendering and Frame Warp aren't supported this way. If NeuralHub can't start, VODKA uses FSR and the log says why.
 
 ### PC recommendations and save imports
 
@@ -315,6 +327,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_ANISO_16=0` | Use the game's own anisotropic filtering instead of 16x, which is on by default. Some pipelines are prepared again at the next start after a change. Same as **16x anisotropic filtering** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
 | `LARP_FULL_REFLECTIONS=1` | Trace reflections at full detail at every quality level, as the game's own Ultra level does. Off by default. Costs some FPS. Does not rebuild shaders. Same as **Full-detail reflections** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
 | `LARP_SECONDARY_MIP_BIAS=soft` | Softer textures with upscaling, for less shimmer on fine patterns such as metal grating and fabric. The default, `sharp`, uses the sharpness the game sets for its upscaler. `off` ignores it, which looks blurrier. Does not rebuild shaders. Same as **Texture sharpness** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
+| `LARP_AMD_DLSS_HOST=<path>` | Use this `neuralhub_host.dll` for DLSS on Radeon instead of the newest one NeuralHub installed. |
 | `LARP_DLSS_KEEP_SR=1` | Keep Super Resolution resident alongside Ray Reconstruction on all GPUs. By default, idle Super Resolution is released after 3 s of clean Ray Reconstruction to avoid duplicate VRAM use, with a bounded 60 s to 10 min hold backoff if the game alternates rapidly (shortened under severe VRAM pressure). Set `=0` to always release on any GPU. |
 
 ### Which Reflex setting applies

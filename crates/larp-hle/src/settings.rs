@@ -141,11 +141,11 @@ impl Opt {
 
     /// Intel's swap chain generates, so XeSS comes and goes with a start.
     fn waits_for_xess(&self) -> bool {
-        use larp_gpu::dlssfg::{xess_asked, xess_presents};
+        use larp_gpu::dlssfg::{xess_asked, xess_presents, xemfg_asked};
         match self.def.target {
-            Target::FrameGeneration => xess_presents() || xess_asked(),
+            Target::FrameGeneration => xess_presents() || xess_asked() || xemfg_asked(),
             Target::FrameGenerator => {
-                xess_presents() || self.wanted.is_some_and(|i| self.def.choices[i].text == "xess")
+                xess_presents() || xemfg_asked() || self.wanted.is_some_and(|i| matches!(self.def.choices[i].text, "xess" | "xemfg"))
             }
             _ => false,
         }
@@ -325,6 +325,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -352,6 +353,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
