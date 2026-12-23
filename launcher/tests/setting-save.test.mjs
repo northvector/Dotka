@@ -212,7 +212,7 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
   }
 })
 
-test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruction on', () => {
+test('Raw reflections can be changed only where DLSS runs, with DLSS and Ray Reconstruction on', () => {
   const dim = (gpu, values) =>
     Object.assign(launcher(gpu, values), {
       config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
@@ -231,6 +231,11 @@ test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruc
   for (const gpu of [amd, intel]) {
     assert.equal(dim(gpu, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, true)
   }
+  const radeon = { ...amd, vendorId: 0x1002, arch: 'rdna4', radeonDlss: true }
+  assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }).offHint, /Turn on .*Ray Reconstruction.* first/)
+  // Auto is FSR on a Radeon.
+  assert.match(dim(radeon, { upscaler: 'default', ray_reconstruction: 'on' }).offHint, /Turn on DLSS first/)
 })
 
 test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {

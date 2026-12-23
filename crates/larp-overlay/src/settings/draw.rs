@@ -259,7 +259,7 @@ fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
-    let version = fit(&format!("VODKA {}", view.version), style, 240.0);
+    let version = fit(&format!("NVODKA-AMD {}", view.version), style, 240.0);
     let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {

@@ -370,10 +370,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
-    const shared = key === 'dlssPreset' || key === 'ray_reconstruction'
+    const shared = ['dlssPreset', 'ray_reconstruction', 'raw_reflections'].includes(key)
     if (shared && radeonDlss(state.hardware)) {
-      return activeProviders().upscaler === 'dlss' ? { disabled: false }
-        : { disabled: true, offHint: t('Turn on {0} first.', 'DLSS') }
+      if (activeProviders().upscaler !== 'dlss') return { disabled: true, offHint: t('Turn on {0} first.', 'DLSS') }
+      return key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on'
+        ? { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
+        : { disabled: false }
     }
     return { disabled: true, offHint: shared && ['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')
       ? t('DLSS on this Radeon needs NeuralHub. Install it, then restart the launcher.')

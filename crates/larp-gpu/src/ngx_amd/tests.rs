@@ -56,6 +56,18 @@ fn staging_renames_the_library_and_follows_what_is_installed() {
 }
 
 #[test]
+fn raw_reflections_are_prepared_only_where_dlss_will_answer() {
+    for chosen in [false, true] {
+        assert!(answers(&State::Active, chosen));
+        // Auto is FSR on a Radeon, which cannot clean them.
+        assert_eq!(answers(&State::NotLoaded, chosen), chosen);
+        for state in [State::NotRadeon, State::NotInstalled, State::Failed(String::new())] {
+            assert!(!answers(&state, chosen), "{state:?}");
+        }
+    }
+}
+
+#[test]
 fn nothing_loads_unless_dlss_was_chosen() {
     load(false, true);
     assert!(LOADED.get().is_none() && !active() && !frames());

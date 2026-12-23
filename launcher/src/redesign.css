@@ -88,6 +88,17 @@
   letter-spacing: -0.01em;
   color: var(--fg);
 }
+.brand-name {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  white-space: nowrap;
+}
+.brand-name small {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--fg-muted);
+}
 .nav {
   position: relative;
   display: flex;
@@ -232,6 +243,15 @@
 .top.icon-links .rail-link {
   width: 36px;
   justify-content: center;
+}
+.top.small-brand .brand {
+  margin-inline-end: 0;
+}
+.top.small-brand .brand b {
+  font-size: 14px;
+}
+.top.small-brand .nv {
+  padding-inline: 8px;
 }
 
 /* ------------------------------------------------------------------ tabs */
@@ -1805,7 +1825,7 @@
   .look span {
     font-size: 14px;
   }
-  .top.icon-links .brand b {
+  .top.icon-links .brand-name {
     display: none;
   }
 }

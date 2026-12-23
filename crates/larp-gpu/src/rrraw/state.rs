@@ -2603,7 +2603,7 @@ pub fn requested() -> bool {
         return WAS_ARMED.load(Relaxed);
     }
     configured() && crate::rr::own_choice() && crate::dlss::dlss_chosen()
-        && (!crate::vendor::selected() || crate::vendor::nvidia())
+        && (!crate::vendor::selected() || crate::vendor::nvidia() || crate::ngx_amd::answers_at_start())
 }
 
 /// This run has no raw reflections, whatever is asked for from here on.

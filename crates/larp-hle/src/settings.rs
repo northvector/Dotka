@@ -710,14 +710,17 @@ pub fn prepare_options(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        // The sharpness chooses between a program and its replacement. The last three decide
-        // together whether the game runs with raw reflections, which leave one replacement out.
+        // The sharpness chooses between a program and its replacement. The last five decide
+        // together whether the game runs with raw reflections, which leave one replacement out:
+        // on a Radeon, DLSS frame generation loads DLSS as well.
         if matches!(
             o.def.target,
             Target::ScreenEffect(_)
                 | Target::AnisotropicFiltering
                 | Target::TextureSharpness
                 | Target::Upscaler
+                | Target::FrameGeneration
+                | Target::FrameGenerator
                 | Target::RayReconstruction
                 | Target::RawReflections
         ) {

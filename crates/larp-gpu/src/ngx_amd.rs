@@ -68,6 +68,20 @@ pub(crate) fn state() -> State {
     }
 }
 
+/// Whether DLSS answers on this Radeon in a run with these settings. Preparing shaders loads
+/// nothing, so there it is whether the game would load it.
+pub(crate) fn answers_at_start() -> bool {
+    answers(&state(), crate::dlss::chosen_at_start())
+}
+
+fn answers(state: &State, chosen: bool) -> bool {
+    match state {
+        State::Active => true,
+        State::NotLoaded => chosen,
+        State::NotRadeon | State::NotInstalled | State::Failed(_) => false,
+    }
+}
+
 /// Why DLSS does not answer, for the log and the settings menu.
 pub(crate) fn missing() -> Option<String> {
     match state() {
