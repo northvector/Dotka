@@ -37,9 +37,11 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-const RELEASE_HOST: &str = "git.gtahub.st";
-const RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases";
-const RELEASE_PAGE: &str = "https://git.gtahub.st/skuza/vodka/releases";
+// This fork updates only from its own releases. An official VODKA build would
+// replace it and drop DLSS on Radeon.
+const RELEASE_SOURCE: &str = "GitHub";
+const RELEASE_API: &str = "https://api.github.com/repos/northvector/Dokta/releases";
+const RELEASE_PAGE: &str = "https://github.com/northvector/Dokta/releases";
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -224,53 +226,61 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| is_release_host(&url))
+    Url::parse(url).is_ok_and(|url| release_attachment(&url))
 }
 
-fn is_release_host(url: &Url) -> bool {
+/// A file of one of this repository's releases. The parsed URL is normalized,
+/// so a port, credentials or dot segments cannot pass.
+fn release_attachment(url: &Url) -> bool {
+    let Some((tag, name)) = url
+        .as_str()
+        .strip_prefix(RELEASE_PAGE)
+        .and_then(|rest| rest.strip_prefix("/download/"))
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    release_tag(tag) && matches!(name, CHECKSUMS_NAME | ASSET_NAME)
+}
+
+fn release_tag(tag: &str) -> bool {
+    let Some((base, pre)) = tag.split_once('-') else {
+        return history::stable(tag).is_some();
+    };
+    history::stable(base).is_some()
+        && pre.split_once('.').is_some_and(|(channel, number)| {
+            matches!(channel, "beta" | "rc")
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+// GitHub redirects each release file to a signed address on one of these hosts.
+// They may serve the requested file, but cannot supply release metadata.
+fn file_host(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.host_str() == Some(RELEASE_HOST)
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
 }
 
-// Forgejo redirects each asset to a numbered attachment on lucia.st (#2490).
-// This host may serve the requested file, but cannot supply release metadata.
-fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
-    let path = url
-        .as_str()
-        .strip_prefix("https://lucia.st/git/skuza/vodka/")?;
-    let (tag, rest) = path.split_once('/')?;
-    let (id, name) = rest.split_once('/')?;
-    if let Some((base, pre)) = tag.split_once('-') {
-        history::stable(base)?;
-        let (channel, number) = pre.split_once('.')?;
-        if !matches!(channel, "beta" | "rc")
-            || number.is_empty()
-            || !number.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-    } else {
-        history::stable(tag)?;
-    }
-    (!id.is_empty()
-        && id.bytes().all(|b| b.is_ascii_digit())
-        && matches!(name, CHECKSUMS_NAME | ASSET_NAME))
-    .then_some((tag, name))
+fn release_metadata(url: &Url) -> bool {
+    url.as_str()
+        .strip_prefix(RELEASE_API)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
 }
 
 fn allowed_response_url(url: &Url) -> bool {
-    is_release_host(url) || mirror_attachment(url).is_some()
+    release_metadata(url) || release_attachment(url) || file_host(url)
 }
 
 fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
-    // GTA Hub serves metadata directly. Only the requested attachment may redirect.
-    let ([original], Some((tag, name))) = (previous, mirror_attachment(next)) else {
-        return false;
-    };
-    original.as_str() == format!("{}/download/{tag}/{name}", RELEASE_PAGE)
+    // The API answers directly. Only a release file may redirect, and only once.
+    matches!(previous, [original] if release_attachment(original)) && file_host(next)
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
@@ -848,17 +858,29 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_gtahub_can_supply_release_metadata_and_assets() {
-        assert!(allowed_update_url(RELEASE_API));
-        for origin in [
-            "https://git.vodka.build", "https://download.vodka.build",
-            "https://github.com", "https://api.github.com", "https://objects.githubusercontent.com",
-            "https://git.gtahub.st:8443", "https://user@git.gtahub.st", "http://git.gtahub.st",
+    fn only_dokta_can_supply_release_metadata_and_assets() {
+        let file = |page: &str| format!("{page}/download/v0.9.3/{ASSET_NAME}");
+        assert!(allowed_update_url(&file(RELEASE_PAGE)));
+        assert!(allowed_response_url(&url(&format!("{RELEASE_API}/latest"))));
+        assert!(allowed_response_url(&url(&format!("{RELEASE_API}?per_page=100"))));
+        for page in [
+            "https://git.gtahub.st/skuza/vodka/releases", "https://git.vodka.build/skuza/vodka/releases",
+            "https://github.com/skuza-oss/vodka/releases", "https://github.com/northvector/vodka/releases",
+            "https://github.com/northvector/Dokta-other/releases", "https://github.com/northvector/Dokta/releases/../../x/releases",
+            "https://github.com:8443/northvector/Dokta/releases", "https://user@github.com/northvector/Dokta/releases",
+            "http://github.com/northvector/Dokta/releases", "https://github.com.evil.example/northvector/Dokta/releases",
         ] {
-            assert!(!allowed_update_url(origin));
-            assert!(!allowed_redirect(&[url(RELEASE_API)], &url(origin)));
+            assert!(!allowed_update_url(&file(page)), "{page}");
+            assert!(!allowed_response_url(&url(&file(page))), "{page}");
+            assert!(!allowed_redirect(&[url(&file(RELEASE_PAGE))], &url(&file(page))), "{page}");
         }
-        assert!(!allowed_redirect(&[url(RELEASE_API)], &url(RELEASE_PAGE)));
+        for metadata in [
+            "https://api.github.com/repos/skuza-oss/vodka/releases/latest",
+            "https://api.github.com/repos/northvector/Dokta/releases-other",
+            "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest",
+        ] {
+            assert!(!allowed_response_url(&url(metadata)), "{metadata}");
+        }
     }
 
     #[test]
@@ -1579,94 +1601,71 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_redirects_only_to_the_requested_release_attachment() {
-        for (tag, id, name) in [
-            ("v0.7.7", "16108", CHECKSUMS_NAME),
-            ("v0.7.7", "16105", ASSET_NAME),
-            ("v0.7.6", "14986", CHECKSUMS_NAME),
-        ] {
-            let original = url(&format!(
-                "https://git.gtahub.st/skuza/vodka/releases/download/{tag}/{name}"
-            ));
-            let attachment = url(&format!(
-                "https://lucia.st/git/skuza/vodka/{tag}/{id}/{name}"
-            ));
-            assert!(allowed_update_url(original.as_str()));
-            assert!(!allowed_update_url(attachment.as_str()));
-            assert!(allowed_redirect(&[original], &attachment));
-            assert!(allowed_response_url(&attachment));
+    fn github_redirects_only_release_files_to_its_file_hosts() {
+        for tag in ["v0.9.3", "v1.2.3-beta.2", "v1.2.3-rc.10"] {
+            for name in [ASSET_NAME, CHECKSUMS_NAME] {
+                let original = url(&format!("{RELEASE_PAGE}/download/{tag}/{name}"));
+                for host in ["release-assets", "objects"] {
+                    let next = url(&format!("https://{host}.githubusercontent.com/asset/1/2?sig=test"));
+                    assert!(allowed_redirect(std::slice::from_ref(&original), &next));
+                    assert!(allowed_response_url(&next));
+                    assert!(!allowed_update_url(next.as_str()));
+                    // One hop, and neither back nor on from there.
+                    assert!(!allowed_redirect(&[original.clone(), next.clone()], &next));
+                    assert!(!allowed_redirect(&[original.clone(), next.clone()], &original));
+                    assert!(!allowed_redirect(&[next.clone()], &next));
+                }
+            }
         }
     }
 
     #[test]
-    fn mirror_prerelease_redirects_require_exact_packager_tags() {
-        for tag in ["v1.2.3-beta.2", "v1.2.3-rc.10"] {
-            let original = url(&format!("{}/download/{tag}/{ASSET_NAME}", RELEASE_PAGE));
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
-            assert!(allowed_redirect(&[original], &next));
-        }
-        for tag in [
-            "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
-            "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1",
-        ] {
-            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
-            assert!(!allowed_response_url(&next), "{tag}");
-        }
-    }
-
-    #[test]
-    fn mirror_redirect_cannot_switch_host_release_or_file() {
-        let previous = [url(
-            "https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
-        )];
+    fn redirects_cannot_leave_the_file_hosts_or_start_elsewhere() {
+        let original = url(&format!("{RELEASE_PAGE}/download/v0.9.3/{CHECKSUMS_NAME}"));
         for target in [
-            "http://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st.evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st@evil.example/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://user:pass@lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st:8443/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st/git/other/vodka/v0.7.7/16108/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/bad/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7//SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt/extra",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt?other",
+            "http://objects.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com.evil.example/asset",
+            "https://objects.githubusercontent.com@evil.example/asset",
+            "https://user:pass@objects.githubusercontent.com/asset",
+            "https://objects.githubusercontent.com:8443/asset",
+            "https://raw.githubusercontent.com/northvector/Dokta/main/README.md",
+            "https://lucia.st/git/skuza/vodka/v0.9.3/1/SHA256SUMS.txt",
         ] {
             let next = url(target);
-            assert!(!allowed_redirect(&previous, &next), "{target}");
+            assert!(!allowed_redirect(std::slice::from_ref(&original), &next), "{target}");
             assert!(!allowed_response_url(&next), "{target}");
         }
-        for target in [
-            "https://lucia.st/git/skuza/vodka/v0.7.6/14986/SHA256SUMS.txt",
-            "https://lucia.st/git/skuza/vodka/v0.7.7/16105/vodka-win64.zip",
-            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+        let file = url("https://objects.githubusercontent.com/asset");
+        for start in [
+            format!("{RELEASE_API}/latest"),
+            "https://github.com/skuza-oss/vodka/releases/download/v0.9.3/SHA256SUMS.txt".into(),
+            format!("{RELEASE_PAGE}/download/v0.9.3/other.exe"),
         ] {
-            assert!(!allowed_redirect(&previous, &url(target)), "{target}");
+            assert!(!allowed_redirect(&[url(&start)], &file), "{start}");
         }
     }
 
     #[test]
-    fn mirror_attachment_is_terminal_and_cannot_serve_metadata_or_github() {
-        let attachment = url("https://lucia.st/git/skuza/vodka/v0.7.7/16108/SHA256SUMS.txt");
-        for original in [
-            "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest",
-            "https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt",
+    fn release_files_require_exact_packager_tags() {
+        for tag in [
+            "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
+            "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1", "latest",
         ] {
-            assert!(!allowed_redirect(&[url(original)], &attachment));
+            assert!(!allowed_update_url(&format!("{RELEASE_PAGE}/download/{tag}/{ASSET_NAME}")), "{tag}");
         }
-        let mirror =
-            url("https://git.gtahub.st/skuza/vodka/releases/download/v0.7.7/SHA256SUMS.txt");
-        assert!(!allowed_redirect(&[mirror.clone(), attachment], &mirror));
+        assert!(!allowed_update_url(&format!("{RELEASE_PAGE}/download/v0.9.3/{ASSET_NAME}?other")));
+        assert!(!allowed_update_url(&format!("{RELEASE_PAGE}/download/v0.9.3/{ASSET_NAME}/extra")));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
+    /// Network: `cargo test -- --ignored published_release_is_usable`.
     #[test]
     #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check().expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
+    fn published_release_is_usable() {
+        let info = check().expect("GitHub answers");
+        assert_eq!(info.source, RELEASE_SOURCE);
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+        println!("latest v{} {:?}", info.latest_version, info.asset_url);
 
         let client = http_client(Duration::from_secs(20)).unwrap();
         let sums = client.get(info.checksums_url.unwrap()).send().unwrap();

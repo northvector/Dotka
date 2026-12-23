@@ -33,11 +33,19 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 
 fn fetch<T: DeserializeOwned>(suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
-    let request = client.get(format!("{RELEASE_API}{suffix}")).header("Accept", "application/json");
-    let name = RELEASE_HOST;
+    let request = client
+        .get(format!("{RELEASE_API}{suffix}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    let name = RELEASE_SOURCE;
     let response = request
         .send()
         .with_context(|| format!("Checking {name} for releases"))?;
+    // GitHub answers so until a first stable release is published.
+    ensure!(
+        suffix != "/latest" || response.status() != reqwest::StatusCode::NOT_FOUND,
+        "No release has been published yet"
+    );
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",
@@ -57,7 +65,7 @@ fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo>
         ensure!(
             tag == expected,
             "Requested {expected}, but {} returned {tag}",
-            RELEASE_HOST
+            RELEASE_SOURCE
         );
     }
     let page = RELEASE_PAGE;
@@ -101,7 +109,7 @@ fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo>
         asset_url: Some(zip.browser_download_url.clone()),
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
-        source: RELEASE_HOST.to_owned(),
+        source: RELEASE_SOURCE.to_owned(),
     })
 }
 
@@ -134,7 +142,7 @@ fn eligible(releases: Vec<ReleaseMetadata>) -> Vec<UpdateInfo> {
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    Ok(eligible(fetch("?limit=100")?))
+    Ok(eligible(fetch("?per_page=100")?))
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -259,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
+    fn release_must_match_requested_tag_and_all_urls() {
         let tag = "v0.5.0";
         assert!(info(fixture(tag), Some(tag)).is_ok());
         assert!(info(fixture(tag), Some("v0.5.1")).is_err());
@@ -293,7 +301,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://git.gtahub.st/skuza/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/northvector/Dokta/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
@@ -308,8 +316,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Live read-only request to GTA Hub"]
-    fn gtahub_history_and_exact_tags_are_usable() {
+    #[ignore = "Live read-only request to GitHub"]
+    fn published_history_and_exact_tags_are_usable() {
         let history = previous_releases().unwrap();
         let first = history.first().expect("no eligible versions");
         let tag = format!("v{}", first.latest_version);
