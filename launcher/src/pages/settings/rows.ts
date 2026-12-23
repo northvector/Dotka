@@ -96,9 +96,11 @@ function renderAppearanceSection(): string {
 function fields(keys: string[], filtering = false): string {
   return `<div class="flat-rows">${keys.map(key => {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
+    // The launcher never sets the light details for a Linux runner.
+    if (key === 'gpuCrashAuto' && state.boot?.platform?.profile === false) return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
-      if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
+      if (key === 'panel_scale' && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
     switch (key) {

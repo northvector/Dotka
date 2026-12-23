@@ -32,6 +32,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Found (\d+) unrecognized extra file\(s\) in shader-replace\. Clean them so only VODKA's shipped shaders remain\.$/, "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."],
   [/^Clean \((\d+) VODKA shader files, no foreign shader packs\)\.$/, "Clean ({0} VODKA shader files, no foreign shader packs)."],
   [/^Removed (\d+) foreign file\(s\) from shader-replace\. Run Prepare Shaders once if needed\.$/, "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."],
+  [/^About ([\d.]+) GB, estimated from the files the driver opened for VODKA\. A very large cache makes starting the game slower\. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA's guide "Deleting NVIDIA Shader Cache files"\.$/, "About {0} GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA's guide \"Deleting NVIDIA Shader Cache files\"."],
   // A file name only. `Downloading x: cause` is an updater error chain, not a progress line.
   [/^Downloading ([^:]+)$/, "Downloading {0}"],
   [/^SHA-256 mismatch: (.+) does not match a file for (.+)$/, "SHA-256 mismatch: {0} does not match a file for {1}"],
@@ -51,6 +52,8 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Choose a data folder with a regular saves directory: (.+)$/, 'Choose a data folder with a regular saves directory: {0}'],
   [/^Unusable save containers: (.+)\. Choose another backup\.$/, 'Unusable save containers: {0}. Choose another backup.'],
   [/^No story saves in (.+)$/, 'No story saves in {0}'],
+  [/^VODKA cannot write to the folder (.+)\.$/, 'VODKA cannot write to the folder {0}.'],
+  [/^(?:Backing up saves before installing the update: )?The drive that holds (.+) is full\. Free up space there and try the update again\.$/, 'The drive that holds {0} is full. Free up space there and try the update again.'],
   [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],
@@ -62,8 +65,8 @@ export function backendText(source: string): string {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
   }
   if (getLanguage() === 'en') return source
-  // The RTSS notice combines the same translated cause and steps as the Play card.
-  if (source.startsWith('RivaTuner Statistics Server (RTSS) ') && source.includes('\n')) {
+  // These notices combine the same translated cause and steps as the Play card.
+  if (/^(?:RivaTuner Statistics Server \(RTSS\) |At one point the game waited 20 seconds or longer for the graphics card\.|The game may have timed out waiting for a frame or shader compilation\.|The game crashed inside the NVIDIA driver\.).*\n/.test(source)) {
     return source.split('\n').map(line => t(line)).join('\n')
   }
   const conflict = /^The selected core differs from this installation\. Select (.+)\.$/.exec(source)
@@ -78,6 +81,10 @@ export function backendText(source: string): string {
   }
   const incomplete = /^Incomplete bundled shader pack \((\d+) missing\) in (.+)\. This is the shader-replace folder next to the selected vodka\.exe: .*Missing files: (.+)$/.exec(source)
   if (incomplete) return t('Incomplete bundled shader pack ({0} missing) in {1}. Restore the matching pack or select the new vodka.exe in Settings → Launcher → Folders → VODKA core. Missing files: {2}', incomplete[1], incomplete[2], incomplete[3])
+  const oldShaders = /^(?:Warning: )?The selected shader folder (.+) holds files from an older VODKA release\. This version cannot start with them, and reinstalling does not change the setting\. (.+)$/s.exec(source)
+  if (oldShaders) return t('The selected shader folder {0} holds files from an older VODKA release. This version cannot start with them, and reinstalling does not change the setting.', oldShaders[1]) + ' ' + t(oldShaders[2])
+  const override = /^The environment variable LARP_SHADER_REPLACE selects the shader folder (.+)\. Remove the variable and restart VODKA to use the bundled shaders\.$/s.exec(source)
+  if (override) return t('The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.', override[1])
   const foreign = /^Warning: found (\d+) foreign file\(s\) in shader-replace(.*?)\. Foreign shader packs .*Open System → Health → Remove foreign shaders to clean it\.$/.exec(source)
   if (foreign) return t('Warning: found {0} foreign file(s) in shader-replace{1}. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.', foreign[1], foreign[2])
   const memory = /^RAM (.+?), swap (.+?), free cache space (.+)$/.exec(source)

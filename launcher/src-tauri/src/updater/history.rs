@@ -125,11 +125,7 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
-            anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    first_available(|source| release(source, Some(tag))).with_context(|| format!("Could not verify {tag}"))
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
@@ -147,17 +143,27 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
-        Source::Mirror => "?limit=100",
+        Source::Vodka | Source::Mirror => "?limit=100",
     };
     Ok(eligible(source, fetch(source, suffix)?))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    list(Source::GitHub).or_else(|github| {
-        list(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    previous_releases_with(list)
+}
+
+fn previous_releases_with(mut fetch_list: impl FnMut(Source) -> Result<Vec<UpdateInfo>>) -> Result<Vec<UpdateInfo>> {
+    let mut answered = false;
+    let result = first_available(|source| {
+        let releases = fetch_list(source)?;
+        answered = true;
+        ensure!(!releases.is_empty(), "No eligible previous releases");
+        Ok(releases)
+    });
+    match result {
+        Err(_) if answered => Ok(Vec::new()),
+        other => other,
+    }
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -283,6 +289,18 @@ mod tests {
     }
 
     #[test]
+    fn first_party_release_requires_exact_first_party_assets() {
+        let source = Source::Vodka;
+        let tag = "v0.9.0";
+        let release = info(source, fixture(source, tag), Some(tag)).unwrap();
+        assert_eq!(release.source, "git.vodka.build");
+        assert!(allowed_update_url(release.checksums_url.as_deref().unwrap()));
+        let mut bad = fixture(source, tag);
+        bad.assets[1].browser_download_url = cdn_zip(tag).unwrap();
+        assert!(info(source, bad, Some(tag)).is_err());
+    }
+
+    #[test]
     fn mirror_must_match_requested_tag_and_all_urls() {
         let mirror = Source::Mirror;
         let tag = "v0.5.0";
@@ -336,9 +354,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Live read-only request to both release hosts"]
+    fn empty_history_falls_through_and_is_distinct_from_network_failure() {
+        let entries = previous_releases_with(|source| match source {
+            Source::Vodka => Ok(Vec::new()),
+            Source::GitHub => bail!("HTTP 451"),
+            Source::Mirror => Ok(vec![info(source, fixture(source, "v0.5.0"), None)?]),
+        }).unwrap();
+        assert_eq!(entries[0].source, Source::Mirror.name());
+        assert!(previous_releases_with(|_| Ok(Vec::new())).unwrap().is_empty());
+        assert!(previous_releases_with(|_| bail!("offline")).is_err());
+    }
+
+    #[test]
+    #[ignore = "Live read-only request to all release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
+        for source in [Source::Vodka, Source::GitHub, Source::Mirror] {
             let history = list(source).unwrap();
             let first = history.first().expect("no eligible versions");
             let tag = format!("v{}", first.latest_version);

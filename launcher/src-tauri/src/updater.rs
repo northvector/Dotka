@@ -39,11 +39,10 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
+/// Trusted metadata sources in preference order. The CDN only serves ZIPs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    Vodka,
     GitHub,
     Mirror,
 }
@@ -51,6 +50,7 @@ pub enum Source {
 impl Source {
     fn name(self) -> &'static str {
         match self {
+            Source::Vodka => "git.vodka.build",
             Source::GitHub => "GitHub",
             Source::Mirror => "git.gtahub.st",
         }
@@ -58,6 +58,7 @@ impl Source {
 
     fn api(self) -> &'static str {
         match self {
+            Source::Vodka => "https://git.vodka.build/api/v1/repos/skuza/vodka/releases",
             Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
             Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
         }
@@ -65,6 +66,7 @@ impl Source {
 
     fn page(self) -> String {
         match self {
+            Source::Vodka => "https://git.vodka.build/skuza/vodka/releases".to_owned(),
             Source::GitHub => format!("https://github.com/{REPO}/releases"),
             Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
         }
@@ -89,7 +91,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Release metadata host, independent of the ZIP delivery endpoint.
     pub source: String,
 }
 
@@ -270,6 +272,7 @@ fn release_source(url: &Url) -> Option<Source> {
         | "objects.githubusercontent.com"
         | "release-assets.githubusercontent.com"
         | "uploads.github.com" => Some(Source::GitHub),
+        "git.vodka.build" => Some(Source::Vodka),
         "git.gtahub.st" => Some(Source::Mirror),
         _ => None,
     }
@@ -301,6 +304,11 @@ fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
     .then_some((tag, name))
 }
 
+fn cdn_zip(tag: &str) -> Option<String> {
+    history::stable(tag)?;
+    Some(format!("https://download.vodka.build/{tag}/{ASSET_NAME}"))
+}
+
 fn allowed_response_url(url: &Url) -> bool {
     release_source(url).is_some() || mirror_attachment(url).is_some()
 }
@@ -312,6 +320,13 @@ fn allowed_redirect(previous: &[Url], next: &Url) -> bool {
     }
     if let Some(source) = release_source(next) {
         return previous.last().and_then(release_source) == Some(source);
+    }
+    // Only a canonical first-party ZIP request can redirect to its exact CDN object.
+    if let [original] = previous
+        && let Some(tag) = next.path_segments().and_then(|mut parts| parts.next())
+        && cdn_zip(tag).as_deref() == Some(next.as_str())
+    {
+        return original.as_str() == format!("{}/download/{tag}/{ASSET_NAME}", Source::Vodka.page());
     }
     let ([original], Some((tag, name))) = (previous, mirror_attachment(next)) else {
         return false;
@@ -362,14 +377,19 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
-pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
+fn first_available<T>(mut request: impl FnMut(Source) -> Result<T>) -> Result<T> {
+    let mut failures = Vec::new();
+    for source in [Source::Vodka, Source::GitHub, Source::Mirror] {
+        match request(source) {
+            Ok(result) => return Ok(result),
+            Err(error) => failures.push(format!("{}: {error:#}", source.name())),
+        }
     }
+    bail!("No release source available. {}", failures.join(". "))
+}
+
+pub fn check() -> Result<UpdateInfo> {
+    first_available(check_source)
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
@@ -462,74 +482,103 @@ fn download_verified_zip(
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    emit_progress(
-        app,
-        "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
-        0,
-        info.asset_size,
-    );
-    let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
-    ensure!(
-        response.status().is_success(),
-        "Update download returned HTTP {}",
-        response.status()
-    );
-    ensure!(allowed_response_url(response.url()), "Unexpected download host");
-    let total = response.content_length().or(info.asset_size);
-    if let Some(len) = total {
-        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
-    }
-
-    let mut temp = NamedTempFile::new_in(dir)
-        .or_else(|_| NamedTempFile::new())
-        .context("Creating temporary download file")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    let mut last_emit = Instant::now();
-    loop {
-        let n = response
-            .read(&mut buffer)
-            .context("Reading update archive")?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        ensure!(
-            downloaded <= MAX_RELEASE_ZIP,
-            "Update archive exceeded size limit"
+    // Both attempts must verify the complete ZIP against the same release.
+    let cdn = if info.source == Source::Vodka.name() {
+        cdn_zip(&format!("v{}", info.latest_version))
+    } else {
+        None
+    };
+    let attempt = |endpoint: Option<&str>| -> Result<NamedTempFile> {
+        emit_progress(
+            app,
+            "downloading",
+            format!("Downloading VODKA v{}…", info.latest_version),
+            0,
+            info.asset_size,
         );
-        hasher.update(&buffer[..n]);
-        temp.write_all(&buffer[..n])
-            .context("Writing update archive")?;
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
-                "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
-                downloaded,
-                total,
-            );
-            last_emit = Instant::now();
+        let mut response = if let Some(cdn_url) = endpoint {
+            // A blocking client timeout bounds each stalled read, not total transfer time.
+            http_client(Duration::from_secs(25))?.get(cdn_url).send()
+        } else {
+            retry_interrupted_get(|| client.get(asset_url).send())
         }
-    }
-    if let Some(expected) = info.asset_size {
-        ensure!(downloaded == expected, "Release size differs from the published metadata");
-    }
-    temp.flush().context("Flushing update archive")?;
-    temp.as_file_mut().seek(SeekFrom::Start(0))?;
+        .context("Downloading vodka-win64.zip")?;
+        ensure!(
+            response.status().is_success(),
+            "Update download returned HTTP {}",
+            response.status()
+        );
+        ensure!(
+            allowed_response_url(response.url()) || cdn.as_deref() == Some(response.url().as_str()),
+            "Unexpected download host"
+        );
+        let total = response.content_length().or(info.asset_size);
+        if let Some(len) = total {
+            ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
+        }
 
-    emit_progress(
-        app,
-        "verifying",
-        "Verifying SHA-256 checksum…",
-        downloaded,
-        total,
-    );
-    verify_checksum(hasher, &expected_hash)?;
-    Ok(temp)
+        let mut temp = NamedTempFile::new_in(dir)
+            .or_else(|_| NamedTempFile::new())
+            .context("Creating temporary download file")?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_emit = Instant::now();
+        loop {
+            let n = response
+                .read(&mut buffer)
+                .context("Reading update archive")?;
+            if n == 0 {
+                break;
+            }
+            downloaded += n as u64;
+            ensure!(
+                downloaded <= MAX_RELEASE_ZIP,
+                "Update archive exceeded size limit"
+            );
+            hasher.update(&buffer[..n]);
+            temp.write_all(&buffer[..n])
+                .context("Writing update archive")?;
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                emit_progress(
+                    app,
+                    "downloading",
+                    format!("Downloading VODKA v{}…", info.latest_version),
+                    downloaded,
+                    total,
+                );
+                last_emit = Instant::now();
+            }
+        }
+        if let Some(expected) = info.asset_size {
+            ensure!(downloaded == expected, "Release size differs from the published metadata");
+        }
+        temp.flush().context("Flushing update archive")?;
+        temp.as_file_mut().seek(SeekFrom::Start(0))?;
+
+        emit_progress(
+            app,
+            "verifying",
+            "Verifying SHA-256 checksum…",
+            downloaded,
+            total,
+        );
+        verify_checksum(hasher, &expected_hash)?;
+        Ok(temp)
+    };
+    cdn_then_origin(cdn.as_deref(), attempt)
+}
+
+fn cdn_then_origin<T>(
+    cdn: Option<&str>,
+    mut attempt: impl FnMut(Option<&str>) -> Result<T>,
+) -> Result<T> {
+    let Some(url) = cdn else {
+        return attempt(None);
+    };
+    attempt(Some(url)).or_else(|error| {
+        attempt(None).with_context(|| format!("CDN failed ({error:#}), then origin failed"))
+    })
 }
 
 fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
@@ -847,18 +896,39 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Try the other host once, running the entire verification path again.
+/// Retry on the remaining hosts, running the entire verification path again.
 /// Keep the selected tag even if a newer release appears during download.
 fn download_with_fallback<T>(
     info: UpdateInfo,
+    download: impl FnMut(&UpdateInfo) -> Result<T>,
+) -> Result<(UpdateInfo, T)> {
+    download_with_resolver(info, download, history::release)
+}
+
+fn download_with_resolver<T>(
+    info: UpdateInfo,
     mut download: impl FnMut(&UpdateInfo) -> Result<T>,
+    mut resolve: impl FnMut(Source, Option<&str>) -> Result<UpdateInfo>,
 ) -> Result<(UpdateInfo, T)> {
     match download(&info) {
         Ok(package) => Ok((info, package)),
+        Err(primary) if info.source == Source::Vodka.name() => {
+            let tag = format!("v{}", info.latest_version);
+            let mut failures = vec![format!("{}: {primary:#}", info.source)];
+            for source in [Source::GitHub, Source::Mirror] {
+                match resolve(source, Some(&tag)).and_then(|other| {
+                    download(&other).map(|package| (other, package))
+                }) {
+                    Ok(result) => return Ok(result),
+                    Err(error) => failures.push(format!("{}: {error:#}", source.name())),
+                }
+            }
+            bail!("Could not download {tag}. {}", failures.join(". "))
+        }
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
         Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
+            let mirror = resolve(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
             ensure!(
@@ -946,6 +1016,107 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn private_primary_and_missing_github_fall_back_to_gtahub() {
+        let mut attempts = Vec::new();
+        let result = first_available(|source| {
+            attempts.push(source);
+            ensure!(source == Source::Mirror, "HTTP 404");
+            Ok(source)
+        }).unwrap();
+        assert_eq!(result, Source::Mirror);
+        assert_eq!(attempts, [Source::Vodka, Source::GitHub, Source::Mirror]);
+    }
+
+    #[test]
+    fn cdn_is_terminal_and_bound_to_the_same_first_party_zip() {
+        let tag = "v0.9.0";
+        let zip = url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Vodka.page()));
+        let target = url(&cdn_zip(tag).unwrap());
+        assert!(!allowed_update_url(target.as_str()));
+        assert!(allowed_redirect(std::slice::from_ref(&zip), &target));
+        assert!(!allowed_redirect(std::slice::from_ref(&target), &zip));
+        for wrong in [
+            format!("https://download.vodka.build/{tag}/{CHECKSUMS_NAME}"),
+            format!("https://download.vodka.build.evil.example/{tag}/{ASSET_NAME}"),
+            cdn_zip("v0.9.1").unwrap(),
+            format!("{target}?other"),
+        ] {
+            assert!(!allowed_redirect(std::slice::from_ref(&zip), &url(&wrong)));
+        }
+        assert!(cdn_zip("v0.9.0/../foo").is_none());
+        assert!(!allowed_redirect(&[url(Source::Vodka.api())], &target));
+        assert!(!allowed_redirect(&[url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Mirror.page()))], &target));
+    }
+
+    #[test]
+    fn invalid_cdn_body_retries_the_origin_with_the_same_checksum() {
+        let expected = format!("{:x}", Sha256::digest(b"verified zip"));
+        let mut attempts = Vec::new();
+        cdn_then_origin(Some("cdn"), |endpoint| {
+            attempts.push(endpoint.is_some());
+            let body: &[u8] = if endpoint.is_some() { b"stale zip" } else { b"verified zip" };
+            verify_checksum(Sha256::new_with_prefix(body), &expected)
+        }).unwrap();
+        assert_eq!(attempts, [true, false]);
+        let error = cdn_then_origin::<()>(Some("cdn"), |endpoint| {
+            if endpoint.is_some() {
+                bail!("CDN connection dropped");
+            }
+            bail!("origin HTTP 503")
+        }).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("CDN connection dropped") && message.contains("origin HTTP 503"));
+    }
+
+    #[test]
+    fn first_party_download_uses_the_same_tag_and_retains_all_failures() {
+        for fail_mirror in [false, true] {
+            let mut attempts = Vec::new();
+            let first = UpdateInfo { source: Source::Vodka.name().into(), ..mirror_release() };
+            let result = download_with_resolver(first, |info| {
+                attempts.push(info.source.clone());
+                ensure!(info.source == Source::Mirror.name(), "primary timed out");
+                ensure!(!fail_mirror, "mirror unavailable");
+                Ok(())
+            }, |source, tag| {
+                assert_eq!(tag, Some("v0.7.7"));
+                ensure!(source != Source::GitHub, "HTTP 451");
+                assert_eq!(source, Source::Mirror);
+                Ok(mirror_release())
+            });
+            assert_eq!(attempts, ["git.vodka.build", "git.gtahub.st"]);
+            if fail_mirror {
+                let message = format!("{:#}", result.unwrap_err());
+                for reason in ["primary timed out", "HTTP 451", "mirror unavailable"] {
+                    assert!(message.contains(reason));
+                }
+            } else {
+                assert_eq!(result.unwrap().0.source, Source::Mirror.name());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_noncanonical_first_party_hosts_and_zip_paths() {
+        let original = url(&format!("{}/download/v0.9.0/{ASSET_NAME}", Source::Vodka.page()));
+        for host in ["git.vodka.build", "download.vodka.build"] {
+            for base in [
+                format!("http://{host}"),
+                format!("https://{host}:8443"),
+                format!("https://user@{host}"),
+                format!("https://other.{host}"),
+                format!("https://{host}.example"),
+            ] {
+                let bad = url(&format!("{base}/v0.9.0/{ASSET_NAME}"));
+                assert!(!allowed_update_url(bad.as_str()));
+                assert!(!allowed_redirect(std::slice::from_ref(&original), &bad));
+            }
+        }
+        let wrong = url("https://download.vodka.build/v0.9.0/../v0.9.1/vodka-win64.zip");
+        assert!(!allowed_redirect(&[original], &wrong));
+    }
+
     fn mirror_release() -> UpdateInfo {
         let page = Source::Mirror.page();
         UpdateInfo {

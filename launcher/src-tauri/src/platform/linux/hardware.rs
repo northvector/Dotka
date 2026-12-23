@@ -43,13 +43,24 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
     })
 }
 
-/// Whether a card is discrete. NVIDIA never ships an integrated GPU. Intel's
-/// iGPU is always PCI device 00:02.0, so Arc cards elsewhere are discrete.
-/// AMD APUs cannot be told apart by PCI alone, so AMD counts as discrete:
-/// the worst case is no selection, never the wrong one. An Intel card with
-/// an unknown slot is treated the same way.
-fn is_discrete(vendor: u32, slot: &str) -> bool {
-    !(vendor == 0x8086 && slot.ends_with("00:02.0"))
+/// Only a positive northbridge voltage label identifies an AMD APU.
+/// Missing or unreadable hwmon data keeps the selection ambiguous.
+fn is_amd_apu(device: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(device.join("hwmon")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("in1_label"))
+            .is_ok_and(|label| label.trim().eq_ignore_ascii_case("vddnb"))
+    })
+}
+
+fn is_discrete(device: &Path, vendor: u32, slot: &str) -> bool {
+    match vendor {
+        0x8086 => !slot.ends_with("00:02.0"),
+        0x1002 => !is_amd_apu(device),
+        _ => true,
+    }
 }
 
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
@@ -149,7 +160,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
                 .to_owned(),
             Some(vendor),
             vram,
-            is_discrete(vendor, slot),
+            is_discrete(&device, vendor, slot),
         ));
     }
     inventory.count = cards.len();
@@ -398,5 +409,33 @@ fn selection_across_igpu_and_dgpu_combinations() {
         let mut hw = empty_hardware();
         describe(&mut hw, t.path(), "");
         assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
+}
+
+#[test]
+fn only_a_positive_apu_label_excludes_amd_from_discrete_selection() {
+    for vendor in [0x10de, 0x1002] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let drm = root.join("sys/class/drm");
+        let apu = drm.join("card0/device");
+        let card = drm.join("card1/device");
+        fs::create_dir_all(&apu).unwrap();
+        fs::create_dir_all(&card).unwrap();
+        fs::write(apu.join("uevent"), "PCI_ID=1002:164E\n").unwrap();
+        fs::write(card.join("uevent"), format!("PCI_ID={vendor:04X}:1234\n")).unwrap();
+        fs::write(card.join("mem_info_vram_total"), "8589934592").unwrap();
+        let mut hw = empty_hardware();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        let sensor = apu.join("hwmon/hwmon3");
+        fs::create_dir_all(&sensor).unwrap();
+        fs::write(sensor.join("in1_label"), "vddgfx\n").unwrap();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        fs::write(sensor.join("in1_label"), "vddnb\n").unwrap();
+        assert_eq!(describe(&mut hw, root, "").count, 2);
+        assert_eq!(hw.vendor_id, Some(vendor));
+        assert_eq!(hw.vram_bytes, Some(8589934592));
     }
 }
