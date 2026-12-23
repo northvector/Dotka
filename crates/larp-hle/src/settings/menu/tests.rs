@@ -4,7 +4,8 @@ use crate::settings::{QUEUED, file, state};
 use change::change;
 use input::{poll, poll_with_pad_ids};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{Point, settings::{Control, Row}};
+use larp_overlay::{Point, settings::{Control, PadLook, Row}};
+use crate::modules::gameinput::remap::Set;
 use pointer::Pointer;
 
 // Run tests that touch the camera, GPU settings or live controls in a fresh
@@ -670,6 +671,362 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
         assert!(!poll(&mut s, 0, false, &[]));
     }
     assert!(std::fs::read_to_string(&s.path).unwrap().contains("; keep"));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn a_controller_action_row_binds_the_next_button_pressed_and_swaps_like_a_key_row() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-pad-bind-menu-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\n").unwrap();
+    // Sprint / Confirm: the action on Cross, on foot.
+    let key = "controller_remap_cross";
+    select(&mut s, Tab::Controller, Item::Pad(0));
+    let setting = |s: &State| {
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        row.clone()
+    };
+    let pad = |s: &State| match setting(s).control {
+        Control::Pad { buttons, listening, .. } => (buttons, listening),
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &State, key: &str| {
+        let opt = option(s, key).unwrap();
+        opt.wanted.map(|i| opt.def.choices[i].value)
+    };
+    // Every action keeps a button: the buttons press each one once.
+    let whole = |s: &State| {
+        let mut presses = change::Layout::read(s).presses(Set::Foot);
+        presses.sort_unstable();
+        presses == std::array::from_fn(|at| at)
+    };
+    assert_eq!(setting(&s).label, "Sprint / Confirm");
+    assert_eq!(pad(&s), (vec![0], false));
+    assert!(!setting(&s).changed);
+    // No steps through a list.
+    press(&mut s, RIGHT);
+    assert!(s.menu.pending.is_none() && saved(&s, key).is_none());
+    // Cross starts listening. Held on, it is not the new button.
+    s.menu.pad_buttons = 1;
+    assert!(poll(&mut s, CONFIRM, true, &[]));
+    assert_eq!(pad(&s), (vec![0], true));
+    assert!(s.menu.shown.as_ref().unwrap().hints[0].action == "Cancel");
+    assert!(poll(&mut s, CONFIRM, true, &[]));
+    s.menu.pad_buttons = 0;
+    assert!(poll(&mut s, 0, false, &[]));
+    assert!(s.menu.pad_rebind.is_some() && saved(&s, key).is_none());
+    // Triangle: Sprint moves there, and Enter / Exit vehicle to Cross.
+    s.menu.pad_buttons = 1 << 3;
+    assert!(poll(&mut s, 0, true, &[]));
+    assert!(s.menu.pad_rebind.is_none());
+    assert_eq!((saved(&s, "controller_remap_triangle"), saved(&s, key)), (Some(1.0), Some(4.0)));
+    assert_eq!(pad(&s), (vec![3], false));
+    assert!(setting(&s).changed && whole(&s));
+    assert_eq!(s.menu.status.as_ref().unwrap().text, "Sprint / Confirm: Triangle / Y");
+    // On foot alone: the seats keep the buttons they had, each its own now.
+    for set in ["drive", "boat", "fly", "drone"] {
+        assert_eq!(saved(&s, &format!("controller_remap_{set}_cross")), Some(1.0), "{set}");
+        assert_eq!(saved(&s, &format!("controller_remap_{set}_triangle")), Some(4.0), "{set}");
+    }
+    s.menu.pad_buttons = 0;
+    assert!(poll(&mut s, 0, false, &[]));
+    // Escape cancels; the menu stays open and the binding stays.
+    press(&mut s, CONFIRM);
+    assert!(s.menu.pad_rebind.is_some());
+    press(&mut s, BACK);
+    assert!(s.menu.open && s.menu.pad_rebind.is_none());
+    assert_eq!(pad(&s), (vec![3], false));
+    // So does nothing pressed for 5 seconds.
+    press(&mut s, CONFIRM);
+    let soon = Instant::now() + Duration::from_secs(4);
+    assert!(input::poll_at(&mut s, 0, false, &[], soon));
+    assert!(s.menu.pad_rebind.is_some());
+    assert!(input::poll_at(&mut s, 0, false, &[], soon + Duration::from_secs(2)));
+    assert!(s.menu.open && s.menu.pad_rebind.is_none());
+    assert!(s.menu.status.as_ref().unwrap().text.contains("5 seconds"));
+    assert_eq!(pad(&s), (vec![3], false));
+    // Circle binds like any other button, and does not close the menu: what it
+    // did (Reload / Cancel) goes to Triangle.
+    press(&mut s, CONFIRM);
+    s.menu.pad_buttons = 1 << 1;
+    assert!(poll(&mut s, PAD_BACK, true, &[]));
+    assert_eq!(saved(&s, "controller_remap_circle"), Some(1.0));
+    assert_eq!(saved(&s, "controller_remap_triangle"), Some(2.0));
+    assert_eq!(saved(&s, key), Some(4.0));
+    assert_eq!(pad(&s), (vec![1], false));
+    s.menu.pad_buttons = 0;
+    assert!(poll(&mut s, 0, false, &[]));
+    assert!(s.menu.open && whole(&s));
+    // A trigger binds as well; Circle takes over Fire.
+    press(&mut s, CONFIRM);
+    s.menu.pad_buttons = 1 << 7;
+    assert!(poll(&mut s, 0, true, &[]));
+    assert_eq!((saved(&s, "controller_remap_r2"), saved(&s, "controller_remap_circle")), (Some(1.0), Some(8.0)));
+    s.menu.pad_buttons = 0;
+    assert!(poll(&mut s, 0, false, &[]));
+    assert!(whole(&s));
+    // Restore default puts this action back on Cross alone; what Cross did
+    // goes to R2, so every action still has a button.
+    press(&mut s, RESET);
+    assert_eq!(saved(&s, key), None);
+    assert_eq!(saved(&s, "controller_remap_r2"), Some(4.0));
+    assert_eq!(pad(&s), (vec![0], false));
+    assert!(!setting(&s).changed && whole(&s));
+    // A remap made before, by hand: L3 does Sprint too. Both are shown, and
+    // binding Cross again leaves Cross alone on it, L3 back on Crouch.
+    let l3 = s.opts.iter().position(|o| o.def.key == "controller_remap_l3").unwrap();
+    let cross = s.opts[l3].def.choices.iter().position(|c| c.value == 1.0);
+    change::change(&mut s, l3, cross);
+    view::refresh(&mut s, Instant::now(), true);
+    assert_eq!(pad(&s), (vec![0, 8], false));
+    assert!(setting(&s).changed);
+    press(&mut s, CONFIRM);
+    s.menu.pad_buttons = 1;
+    assert!(poll(&mut s, 0, true, &[]));
+    s.menu.pad_buttons = 0;
+    assert!(poll(&mut s, 0, false, &[]));
+    assert_eq!((saved(&s, "controller_remap_l3"), pad(&s)), (None, (vec![0], false)));
+    // F10 closing while listening forgets it.
+    press(&mut s, CONFIRM);
+    assert!(poll(&mut s, TOGGLE, true, &[]));
+    assert!(!s.menu.open && s.menu.pad_rebind.is_none());
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn the_controller_tab_icons_follow_the_pad_connected_and_switch_at_once() {
+    if !isolated(&[]) { return }
+    use crate::modules::gameinput::pretend_pads;
+    let mut s = menu_with_options();
+    let look = |s: &mut State, playstation: bool, other: bool| {
+        pretend_pads(playstation, other);
+        // The next frame, nothing else changed.
+        view::refresh(s, Instant::now(), false);
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        let Control::Pad { look, .. } = row.control else { panic!("{row:?}") };
+        look
+    };
+    select(&mut s, Tab::Controller, Item::Pad(14));
+    // No pad at all: PlayStation buttons.
+    assert_eq!(look(&mut s, false, false), PadLook::PlayStation);
+    // An Xbox or other pad: Xbox buttons, at once.
+    assert_eq!(look(&mut s, false, true), PadLook::Xbox);
+    // A DualSense (USB or Bluetooth): PlayStation buttons again.
+    assert_eq!(look(&mut s, true, false), PadLook::PlayStation);
+    assert_eq!(look(&mut s, false, false), PadLook::PlayStation);
+    pretend_pads(false, false);
+}
+
+/// Binds row `row` to button `at` by pressing it, as the player does.
+fn bind_pad(s: &mut State, row: u8, at: usize) {
+    select(s, Tab::Controller, Item::Pad(row));
+    press(s, CONFIRM);
+    s.menu.pad_buttons = 1 << at;
+    assert!(poll(s, 0, true, &[]));
+    s.menu.pad_buttons = 0;
+    assert!(poll(s, 0, false, &[]));
+    assert!(s.menu.pad_rebind.is_none());
+}
+
+/// The buttons row `row` is shown on.
+fn pad_row(s: &mut State, row: u8) -> Vec<u8> {
+    select(s, Tab::Controller, Item::Pad(row));
+    let v = s.menu.shown.as_ref().unwrap();
+    let Row::Setting(setting) = &v.rows[v.selected] else { panic!() };
+    let Control::Pad { buttons, .. } = &setting.control else { panic!("{setting:?}") };
+    buttons.clone()
+}
+
+fn remap_saved(s: &State, key: &str) -> Option<f64> {
+    let opt = option(s, key).unwrap();
+    opt.wanted.map(|i| opt.def.choices[i].value)
+}
+
+/// Sprint, Handbrake and the rest share a button: each seat has its own
+/// buttons, and what was remapped before goes on everywhere until one is
+/// changed.
+#[test]
+fn each_seat_binds_apart_and_starts_with_the_remaps_made_before() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-pad-sets-menu-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\n").unwrap();
+    // A remap made before the seats had their own: L3 does Cross. It shows on
+    // foot and in every seat, which have nothing of their own yet.
+    let l3 = s.opts.iter().position(|o| o.def.key == "controller_remap_l3").unwrap();
+    let cross = s.opts[l3].def.choices.iter().position(|c| c.value == 1.0);
+    change(&mut s, l3, cross);
+    for row in [0, 14, 37] {
+        assert_eq!(pad_row(&mut s, row), [0, 8], "row {row}");
+    }
+    // Handbrake to Square, in a car alone: Square's action there (Jump)
+    // goes to Cross and L3, which did the handbrake.
+    bind_pad(&mut s, 14, 2);
+    assert_eq!(pad_row(&mut s, 14), [2]);
+    assert_eq!(s.menu.status.as_ref().unwrap().text, "Handbrake: Square / X");
+    assert_eq!(remap_saved(&s, "controller_remap_drive_square"), Some(1.0));
+    assert_eq!(remap_saved(&s, "controller_remap_drive_cross"), Some(3.0));
+    assert_eq!(remap_saved(&s, "controller_remap_drive_l3"), Some(3.0));
+    // On foot, in a boat and swimming, as before.
+    assert_eq!(pad_row(&mut s, 0), [0, 8]);
+    assert_eq!(pad_row(&mut s, 37), [0, 8]);
+    assert_eq!(pad_row(&mut s, 32), [2]);
+    assert_eq!(remap_saved(&s, "controller_remap_square"), None);
+    // The other seats keep what they had when the first change was made,
+    // whatever changes on foot from now on.
+    bind_pad(&mut s, 0, 1);
+    assert_eq!(pad_row(&mut s, 0), [1]);
+    for row in [22, 28, 30] {
+        let a = change::pad_action(row).unwrap();
+        assert_eq!(pad_row(&mut s, row), [a.button as u8], "row {row}");
+    }
+    assert_eq!(pad_row(&mut s, 14), [2]);
+    // Restore default: Handbrake back on Cross alone in a car, and on foot
+    // nothing moves.
+    select(&mut s, Tab::Controller, Item::Pad(14));
+    press(&mut s, RESET);
+    assert_eq!(pad_row(&mut s, 14), [0]);
+    assert_eq!(remap_saved(&s, "controller_remap_drive_cross"), Some(1.0));
+    assert_eq!(pad_row(&mut s, 0), [1]);
+    std::fs::remove_file(s.path).unwrap();
+}
+
+/// The phone and the menus are the same in every seat: binding one moves it
+/// in all.
+#[test]
+fn a_row_of_every_seat_binds_in_all_of_them() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-pad-every-menu-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\n").unwrap();
+    // Map (Touchpad) to D-pad down: Quick navigation goes to the touchpad.
+    bind_pad(&mut s, 40, 11);
+    assert_eq!(pad_row(&mut s, 40), [11]);
+    assert_eq!(pad_row(&mut s, 39), [15]);
+    for set in ["", "drive_", "boat_", "fly_", "drone_"] {
+        assert_eq!(remap_saved(&s, &format!("controller_remap_{set}down")), Some(16.0), "{set}");
+        assert_eq!(remap_saved(&s, &format!("controller_remap_{set}touchpad_click")), Some(12.0), "{set}");
+    }
+    select(&mut s, Tab::Controller, Item::Pad(40));
+    press(&mut s, RESET);
+    assert_eq!(pad_row(&mut s, 40), [15]);
+    for set in Set::ALL {
+        let presses = change::Layout::read(&s).presses(set);
+        assert_eq!(presses, std::array::from_fn(|at| at), "{set:?}");
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+/// Each action writes the file once, however many buttons it moves, and one
+/// that cannot be saved changes nothing.
+#[test]
+fn a_remap_is_saved_in_one_write_or_not_at_all() {
+    if !isolated(&[]) { return }
+    use crate::modules::gameinput::options;
+    let writes = || crate::settings::INI_WRITES.get();
+    let mut s = menu_with_options();
+    let path = std::env::temp_dir().join(format!("larp-pad-writes-menu-{}.ini", std::process::id()));
+    s.path = path.clone();
+    std::fs::write(&s.path, "[picture]\n; keep\n").unwrap();
+    let live = || Set::ALL.map(|set| set.options().iter().map(|&o| options::chosen(o)).collect::<Vec<_>>());
+    let opts = |s: &State| s.opts.iter().map(|o| (o.wanted, o.running)).collect::<Vec<_>>();
+    // The first change gives each seat its own sixteen: 66 choices.
+    let before = writes();
+    bind_pad(&mut s, 0, 3);
+    assert_eq!(writes(), before + 1);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("controller_remap_").count(), 2 + 4 * 16, "{text}");
+    assert!(text.contains("; keep"));
+    let moved = (live(), opts(&s), text);
+    assert_eq!(moved.0[Set::Foot as usize][3], Some(1.0));
+    // Binding it where it already is writes nothing.
+    bind_pad(&mut s, 0, 3);
+    assert_eq!(writes(), before + 1);
+    // A place that cannot be written to: the action, its reset and the reset
+    // of all say so, and the file, the menu and the game keep what they had.
+    s.path = path.with_extension("missing").join("settings.ini");
+    let failed = |s: &State| {
+        let status = s.menu.status.as_ref().unwrap();
+        assert!(status.problem && status.text.starts_with("Could not save settings.ini."), "{}", status.text);
+        assert_eq!((live(), opts(s), std::fs::read_to_string(&path).unwrap()), moved);
+    };
+    bind_pad(&mut s, 0, 1);
+    failed(&s);
+    select(&mut s, Tab::Controller, Item::Pad(0));
+    press(&mut s, RESET);
+    failed(&s);
+    select(&mut s, Tab::Controller, Item::Pad(catalog::RESET_BUTTONS));
+    press(&mut s, CONFIRM);
+    press(&mut s, CONFIRM);
+    failed(&s);
+    // Back where it can be: one write resets every set.
+    s.path = path.clone();
+    let before = writes();
+    press(&mut s, CONFIRM);
+    press(&mut s, CONFIRM);
+    assert_eq!(writes(), before + 1);
+    assert!(live().iter().flatten().all(Option::is_none));
+    assert!(!change::Layout::read(&s).any_moved());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// An aircraft's yaw and fire rows are about the buttons they are on while
+/// "Aircraft bumper yaw" is on.
+#[test]
+fn flying_rows_follow_aircraft_bumper_yaw() {
+    // An empty file loads the built-in bindings.
+    let own = std::env::temp_dir().join(format!("larp-pad-fly-{}", std::process::id()));
+    let bindings = own.join("bindings.ini");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(&bindings, "").unwrap();
+    let parent = !isolated(&[
+        ("LARP_MNK", "1"),
+        ("LARP_MNK_BINDINGS", bindings.to_str().unwrap()),
+        ("LARP_DATA_DIR", own.to_str().unwrap()),
+    ]);
+    std::fs::remove_dir_all(&own).unwrap();
+    if parent { return }
+    let own = std::path::PathBuf::from(std::env::var_os("LARP_DATA_DIR").unwrap());
+    assert_eq!(mnk::bindings_path(), Some(own.join("bindings.ini")));
+    let mut s = menu_with_options();
+    s.path = own.join("settings.ini");
+    std::fs::write(&s.path, "[picture]\n").unwrap();
+    assert_eq!([23, 24, 25].map(|row| pad_row(&mut s, row)), [[2], [1], [5]]);
+    mnk::set_aircraft_bumper_yaw_enabled(true).unwrap();
+    mnk::set_native_actions_enabled(true).unwrap();
+    assert_eq!([22, 23, 24, 25, 0].map(|row| pad_row(&mut s, row)), [[7], [4], [5], [0], [0]]);
+    // Fire onto R2 while flying: Cross takes the throttle.
+    bind_pad(&mut s, 25, 7);
+    assert_eq!(remap_saved(&s, "controller_remap_fly_r2"), Some(1.0));
+    assert_eq!(remap_saved(&s, "controller_remap_fly_cross"), Some(8.0));
+    mnk::set_native_actions_enabled(false).unwrap();
+    assert_eq!(pad_row(&mut s, 25), [5]);
+}
+
+/// The last row puts every button back on its own, in every seat, on the
+/// second press.
+#[test]
+fn the_reset_row_puts_every_button_back_on_the_second_press() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-pad-reset-menu-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\n").unwrap();
+    bind_pad(&mut s, 14, 2);
+    bind_pad(&mut s, 0, 3);
+    let remapped = |s: &State| s.opts.iter().filter(|o| o.def.key.starts_with("controller_remap_") && o.wanted.is_some()).count();
+    let any_moved = |s: &State| change::Layout::read(s).any_moved();
+    assert!(any_moved(&s) && remapped(&s) > 0);
+    select(&mut s, Tab::Controller, Item::Pad(catalog::RESET_BUTTONS));
+    press(&mut s, CONFIRM);
+    assert!(any_moved(&s));
+    press(&mut s, CONFIRM);
+    assert!(!any_moved(&s));
+    assert_eq!(remapped(&s), 0);
+    assert_eq!(s.menu.status.as_ref().unwrap().text, "Controller buttons reset.");
+    assert_eq!((pad_row(&mut s, 0), pad_row(&mut s, 14)), (vec![0], vec![0]));
     std::fs::remove_file(s.path).unwrap();
 }
 

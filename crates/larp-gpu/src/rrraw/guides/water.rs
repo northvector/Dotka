@@ -145,6 +145,7 @@ bool water_traced(uint2 p) {
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    RAW_GATE
     if (any(id.xy >= size)) return;
     float4 water = water_in[id.xy];
     float water_depth = water_depth_in[id.xy];

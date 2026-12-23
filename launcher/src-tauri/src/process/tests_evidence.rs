@@ -645,6 +645,61 @@ const HUNG_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_HUNG (0x8
 const RESET_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_RESET (0x887A0007).";
 
 #[test]
+fn device_removal_accepts_only_the_adjacent_windows_continuation() {
+    let code = Some(0x887A_0005_u32 as i32);
+    let first = "larp: host GPU failure: device removed while checking relay fences; \
+        device removed: The application does not have the required access privileges.";
+    let second = "Writing to a shared resource with read-only access. (0x887A002B); no debug layer messages";
+    let expected = "GPU failure (0x887A0005). DXGI_ERROR_ACCESS_DENIED (0x887A002B).";
+    let message = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
+    let generic = message(Diagnostics::default());
+    assert_eq!(message(diagnostics(&[first, second])), expected);
+    let bare = second.split_once("; ").unwrap().0;
+    assert_eq!(message(diagnostics(&[first, bare])), expected);
+    let debug = format!("{first}; debug layer: unrelated");
+    assert_eq!(message(diagnostics(&[&debug, second])), generic);
+    let record = format!("unix time 19, process 42\r\n{first}\r\n{second}\r\n  title said: noise\r\n");
+    let tail = crash_record(&record, 42, 17).unwrap();
+    assert_eq!(diagnose_run(Kind::Play, code, None, &tail), expected);
+    assert!(crash_record(&record, 43, 17).is_none());
+    assert!(crash_record(&record, 42, 20).is_none());
+    for bad in [
+        format!("  title said: {second}"),
+        format!("debug layer: {second}"),
+        format!("larp: host GPU failure: {second}"),
+        format!("noise\n{second}"),
+        format!("unhandled exception 0xc0000005 at other.dll+0x1\n{second}"),
+        format!("\n{second}"),
+        second.replace("002B", "002B0"),
+        second.replace("887A002B", "80070005"),
+        second.replace("; no debug", "; extra; no debug"),
+    ] {
+        assert_eq!(message(diagnostics(&[GPU_HUNG, first, &bad])), generic, "{bad}");
+        assert_eq!(removal_reason(&format!("{first}\n{bad}")), None, "{bad}");
+    }
+    let mut d = diagnostics(&[first]);
+    let stdout = Line { source: "stdout", text: second.into() };
+    d.observe(Kind::Play, &stdout, &second.to_ascii_lowercase());
+    assert_eq!(message(d), generic);
+    assert_eq!(message(diagnostics(&[first, second, BREAK])), generic);
+    assert_eq!(message(diagnostics(&[first, second, GPU_HUNG])), HUNG_NOTICE);
+    for (hex, name) in [
+        ("0001", "DXGI_ERROR_INVALID_CALL"),
+        ("0006", "DXGI_ERROR_DEVICE_HUNG"),
+        ("0007", "DXGI_ERROR_DEVICE_RESET"),
+        ("0020", "DXGI_ERROR_DRIVER_INTERNAL_ERROR"),
+        ("002B", "DXGI_ERROR_ACCESS_DENIED"),
+        ("0042", "HRESULT"),
+    ] {
+        let line = GPU_HUNG.replace("Fehler (0x887A0006)", &format!("Erreur (0x887a{hex})"));
+        let expected = format!("GPU failure (0x887A0005). {name} (0x887A{hex}).");
+        assert_eq!(message(diagnostics(&[&line])), expected);
+        let next = format!("Accès refusé. (0x887A{hex}); debug layer: autre erreur (0x887A0007)");
+        assert_eq!(message(diagnostics(&[first, &next])), expected);
+    }
+}
+
+#[test]
 fn play_removal_preserves_only_the_terminal_device_reason() {
     let code = Some(0x887A_0005_u32 as i32);
     let diagnose = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
@@ -986,6 +1041,91 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("internal VODKA error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
+}
+
+// Nothing left below 4 GB for the title's 185 MB block.
+const LOW_REFUSED: &str = "2026-01-02T03:04:05.000000Z  WARN larp_hle::modules::xmem: XMemVirtualAlloc: failed size=193986560 kind=0x202000 flags=0x7 constrained=true error=8";
+const LOW_BREAK: &str =
+    "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x19f4f58";
+
+fn exit_card(d: Diagnostics, code: i32) -> (String, String, Vec<&'static str>) {
+    let tail = d.fault.join("\n");
+    let card = serde_json::to_value(crash::classify(Some(code), &d, &tail, &d.stack, None, None)).unwrap();
+    let message = if d.low_memory_crash(Kind::Play, Some(code), &tail) {
+        LOW_MEMORY.to_owned()
+    } else {
+        diagnose_run(Kind::Play, Some(code), None, &tail)
+    };
+    let steps = crash::classify(Some(code), &d, &tail, &d.stack, None, None).steps().to_vec();
+    (card["id"].as_str().unwrap().to_owned(), message, steps)
+}
+
+#[test]
+fn no_room_below_4_gb_is_explained_instead_of_blaming_the_game_files() {
+    let code = BREAK_EXIT.unwrap();
+    let before = "WARN larp_hle::modules::xmem: xmem: could not reserve low address space before device creation";
+    let between = "  INFO title: BacktraceBreakpad";
+    let (id, message, steps) =
+        exit_card(diagnostics(&[before, LOW_REFUSED, between, LOW_BREAK, "  #0  larp-image-b99f876b74d4a77f.dll+0x19f4f58"]), code);
+    assert_eq!((id.as_str(), message.as_str()), ("low-memory", LOW_MEMORY));
+    let all = format!("{message} {}", steps.join(" "));
+    assert!(!all.to_lowercase().contains("game files") && !all.contains("verify"), "{all}");
+    assert!(all.contains("without mods"));
+    if !crate::platform::WRAPPED {
+        assert!(all.contains("Bottom-up ASLR and High-entropy ASLR are on") && all.contains("Restart Windows."));
+    }
+    // Another build stops elsewhere, right after the refusal. A fail-fast exit
+    // keeps the breakpoint as its cause.
+    let moved = LOW_BREAK.replace("19f4f58", "1a00000");
+    let out_of_memory = LOW_REFUSED.replace("error=8", "error=14");
+    assert_eq!(exit_card(diagnostics(&[&out_of_memory, &moved]), code).0, "low-memory");
+    assert_eq!(exit_card(diagnostics(&[LOW_REFUSED, LOW_BREAK]), 0xC000_0409_u32 as i32).0, "low-memory");
+}
+
+#[test]
+fn other_crashes_keep_their_own_explanation() {
+    let code = BREAK_EXIT.unwrap();
+    let generic = "Game Assertion / Breakpoint (0x80000003)";
+    for refused in [
+        // High memory, an address the title chose, or too little RAM.
+        LOW_REFUSED.replace("flags=0x7", "flags=0x3"),
+        LOW_REFUSED.replace("constrained=true", "constrained=false"),
+        LOW_REFUSED.replace("error=8", "error=1455"),
+        LOW_REFUSED.replace("error=8", "error=87"),
+        LOW_REFUSED.replace("2026-01-02T03:04:05.000000Z  WARN", "INFO title: WARN"),
+        String::new(),
+    ] {
+        let (id, message, _) = exit_card(diagnostics(&[&refused, LOW_BREAK]), code);
+        assert!(id == "breakpoint" && message.starts_with(generic), "{refused}: {id} {message}");
+    }
+    let driver = "larp: unhandled exception 0x80000003 at nvwgf2umx.dll+0x19f4f58";
+    assert_eq!(exit_card(diagnostics(&[LOW_REFUSED, driver]), code).0, "breakpoint");
+    let access = LOW_BREAK.replace("0x80000003", "0xc0000005");
+    assert_eq!(exit_card(diagnostics(&[LOW_REFUSED, &access]), 0xC000_0005_u32 as i32).0, "access");
+    let commit = "title said: os error 1455";
+    assert_ne!(exit_card(diagnostics(&[LOW_REFUSED, LOW_BREAK, commit]), code).0, "low-memory");
+    let d = diagnostics(&[LOW_REFUSED, LOW_BREAK]);
+    let tail = d.fault.join("\n");
+    assert!(!d.low_memory_crash(Kind::Shaders, BREAK_EXIT, &tail));
+    assert!(!d.low_memory_crash(Kind::Play, Some(0), &tail) && !d.low_memory_crash(Kind::Play, None, &tail));
+
+    // Long after it, only the known place still belongs to it.
+    let ago = |line: &str| {
+        let mut d = diagnostics(&[LOW_REFUSED, line]);
+        d.fault_at = d.low_memory.map(|at| at + Duration::from_secs(600));
+        exit_card(d, code).0
+    };
+    assert_eq!(ago(LOW_BREAK), "low-memory");
+    assert_eq!(ago(&LOW_BREAK.replace("19f4f58", "1a00000")), "breakpoint");
+}
+
+/// The launcher reads the runtime's own line: both must stay the same.
+#[test]
+fn the_refusal_is_read_as_the_runtime_writes_it() {
+    let source = include_str!("../../../../crates/larp-hle/src/modules/xmem.rs");
+    let from = source.find("                size,\n                kind = format_args!(\"{kind:#x}\"),\n                flags = format_args!(\"{flags:#x}\"),\n                constrained,\n                error,\n                \"XMemVirtualAlloc: failed\"");
+    assert!(from.is_some());
+    assert!(source.contains("const ADDRESS_32BIT: u64 = 4;"));
 }
 
 // #4897, as emitted by the loader (the launcher adds "[stderr]" later).

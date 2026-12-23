@@ -145,7 +145,7 @@ impl Drop for Timed {
     }
 }
 
-/// A wait for a frame event slept `us` microseconds.
+/// A frame event or the final present gate slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
     if us > 0 && crate::cardzones::times() {
         SLEPT[0].fetch_add(1, Relaxed);
@@ -357,7 +357,7 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
-         frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
+         frame, the longest in ms): {}; frame events and present gate slept {:.1} times a frame, {:.2} ms; from the title's signal \
          of a fence to the fence's value: {}",
         calls.join("; "),
         slept as f64 / frames,

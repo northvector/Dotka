@@ -24,7 +24,7 @@ impl Count {
     // The caller waits for the submission's fence before reading the allocated words.
     pub(super) fn nonempty(&self) -> Option<bool> {
         let at = self.slot.at();
-        let range = D3D12_RANGE { Begin: at as usize, End: (at + SLOT) as usize };
+        let range = D3D12_RANGE { Begin: at as usize, End: (at + RESULT_BYTES) as usize };
         let mut mapped = std::ptr::null_mut();
         // SAFETY: a readback buffer that holds the slot. Unmapped with nothing written.
         unsafe {
@@ -38,7 +38,8 @@ impl Count {
 }
 
 /// Bytes of one [`Slot`]: the count, and the zero above it that makes a predicate of both.
-const SLOT: u64 = 8;
+const SLOT: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
+const RESULT_BYTES: u64 = 8;
 /// Dispatches under way at a time. A frame has some ten.
 const SLOTS: u32 = 4096;
 
@@ -84,7 +85,7 @@ cbuffer Ask : register(b0) {
     uint records;
     uint stride_words;
     uint has_count;
-    uint slot;
+    uint word;
 };
 StructuredBuffer<uint> args : register(t0);
 StructuredBuffer<uint> count : register(t1);
@@ -102,8 +103,8 @@ void main() {
             ran = n;
         }
     }
-    found[slot * 2u] = ran;
-    found[slot * 2u + 1u] = 0u;
+    found[word] = ran;
+    found[word + 1u] = 0u;
 }
 "#;
 
@@ -147,10 +148,16 @@ fn pass() -> Result<&'static Pass, &'static str> {
 thread_local! {
     static CONDITION: RefCell<Option<Count>> = const { RefCell::new(None) };
     static PREDICATE: RefCell<Option<(ID3D12Resource, u64)>> = const { RefCell::new(None) };
+    static DISPATCH_COUNT: RefCell<Option<(ID3D12Resource, u64)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn condition() -> Option<Count> {
     CONDITION.with(|value| value.borrow().clone())
+}
+
+/// The count used instead of command-list predication on Wine.
+pub(super) fn dispatch_count() -> Option<(ID3D12Resource, u64)> {
+    DISPATCH_COUNT.with(|held| held.borrow().clone())
 }
 
 /// Records `work` so that the card runs it also where the dispatch around it had nothing to do.
@@ -213,7 +220,14 @@ impl Gate {
     pub(crate) fn run(self, list: &HostList, run: impl FnOnce()) {
         let at = self.count.slot.at();
         let prior = CONDITION.replace(Some(self.count));
-        if self.predicated {
+        if self.predicated && crate::vendor::runs_under_wine() {
+            // SetPredication around the raw passes can hang vkd3d-proton on the
+            // first scene. Gate each follow-up dispatch with the same GPU count.
+            // Copy-only roles still follow role_supported, as before.
+            let outer = DISPATCH_COUNT.replace(Some((self.found, at)));
+            run();
+            DISPATCH_COUNT.replace(outer);
+        } else if self.predicated {
             // D3D12 suppresses dispatches and copies when this comparison is true.
             // SAFETY: an open list; the buffer lives for good.
             unsafe { list.list.SetPredication(&self.found, at, D3D12_PREDICATION_OP_EQUAL_ZERO) };
@@ -260,13 +274,17 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
     let slot = pass.slots.take().ok_or("every raw indirect predicate is in use")?;
     let at = slot.at();
     let count = asked.count.unwrap_or(asked.args);
-    let constants = [asked.records, asked.stride / 4, u32::from(asked.count.is_some()), slot.index];
+    let constants = [asked.records, asked.stride / 4, u32::from(asked.count.is_some()), (at / 4) as u32];
     let sources = |sync, access, found: Buffer| {
         let one = |source| Buffer::whole(sync, access, source);
         let all = [found, one(asked.args.0), one(count.0)];
         barriers::record_buffers(list, if asked.args.0 == count.0 { &all[..2] } else { &all });
     };
-    let used = [SYNC_COPY | SYNC_EXECUTE_INDIRECT, ACCESS_COPY_SOURCE | ACCESS_INDIRECT_ARGUMENT];
+    let mut used = [SYNC_COPY | SYNC_EXECUTE_INDIRECT, ACCESS_COPY_SOURCE | ACCESS_INDIRECT_ARGUMENT];
+    if crate::vendor::runs_under_wine() {
+        used[0] |= SYNC_COMPUTE_SHADING;
+        used[1] |= barriers::ACCESS_CONSTANT_BUFFER;
+    }
 
     barriers::flush(list);
     list.mark_work();
@@ -287,13 +305,13 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
         l.SetComputeRootUnorderedAccessView(3, pass.found.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
     }
-    // ExecuteIndirect, SetPredication (both one sync and access) and the report take one snapshot.
+    // The title, follow-up shaders and readback all consume the same snapshot.
     sources(
         [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
         Buffer::whole([SYNC_COMPUTE_SHADING, used[0]], [ACCESS_UNORDERED_ACCESS, used[1]], &pass.found),
     );
     // SAFETY: as above; one slot of both buffers.
-    unsafe { list.list.CopyBufferRegion(&pass.read, at, &pass.found, at, SLOT) };
+    unsafe { list.list.CopyBufferRegion(&pass.read, at, &pass.found, at, RESULT_BYTES) };
     list.keep(asked.args.0);
     list.keep(count.0);
     list.hold(Box::new(slot.clone()));
@@ -336,7 +354,10 @@ pub(super) mod tests {
                 RWTexture2D<uint> dst : register(u0);
                 [RootSignature(RS)]
                 [numthreads(1, 1, 1)]
-                void main() { dst[uint2(x, 0)] = 77; }
+                void main() {
+                    RAW_GATE
+                    dst[uint2(x, 0)] = 77;
+                }
             "#,
         );
         let target = f.texture([2, 1], DXGI_FORMAT_R32_UINT, 4, &bytes_u32([11, 22]), GUIDES_READ, true);
@@ -346,6 +367,8 @@ pub(super) mod tests {
         for (pixel, offset) in [(0, 0), (1, 4)] {
             let asked = Asked { args: (&source, 8), stride: 12, records: 2, count: Some((&source, offset)) };
             prepare(&list, &asked, true).unwrap().run(&list, || {
+                // Wine must still skip empty work without a native command-list predicate.
+                assert_eq!(PREDICATE.with(|p| p.borrow().is_some()), !crate::vendor::runs_under_wine());
                 counts.push(condition().unwrap());
                 let out = WriteView::texture(&target, [2, 1], DXGI_FORMAT_R32_UINT).unwrap();
                 f.dispatch(&pass, &[], &[out], &[pixel], [1, 1], OutputState::Read);

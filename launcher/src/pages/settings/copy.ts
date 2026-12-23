@@ -146,6 +146,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
   neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  gameDisplay: {
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+  },
   aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
@@ -193,6 +197,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
   },
+  enabled: {
+    label: 'Keyboard and mouse',
+    description: 'Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.',
+  },
   nativeAim: {
     label: 'Raw mouse aim',
     description: 'Aims with direct mouse input, without controller-style acceleration.',
@@ -206,6 +214,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   menuMouse: { label: 'Mouse cursor in menus', description: 'Click menus and drag the map with the mouse.' },
   wheelWeaponSwitch: { label: 'Scroll wheel switches weapons' },
   keybinds: { label: 'Key bindings' },
+  buttons: { label: 'Controller buttons' },
   prompts: { label: 'Button icons', description: 'Which button icons the game shows.' },
   nativeActions: { label: 'Extra PC keys' },
   autoPadLayout: {
@@ -288,6 +297,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
   rememberWindowState: { label: 'Remember window size' },
+  playtime: {
+    label: 'Total playtime',
+    description: 'Counts time in games started here, including menus and pauses.',
+  },
   desktopShortcut: {
     label: 'Desktop shortcut',
     description: 'Starts the game directly, without opening the launcher.',
@@ -302,7 +315,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Optional. Leave empty to use the bindings set in Controls.',
   },
   dlssPreset: {
-    label: 'DLSS preset',
+    label: 'DLSS SR preset',
     description: 'Selects the DLSS AI model. Each preset trades sharpness against stability differently.',
   },
   dlssInt8: {

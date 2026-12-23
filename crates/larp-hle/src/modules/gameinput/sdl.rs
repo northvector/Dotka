@@ -266,11 +266,30 @@ struct Snapshot {
 }
 
 /// Between the thread and the source.
-struct Shared {
+pub(super) struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<Motors>; PADS]>,
+}
+
+impl Shared {
+    pub(super) fn source(self: &Arc<Self>) -> Box<dyn Source> {
+        Box::new(Sdl { shared: self.clone(), packets: Packets::default() })
+    }
+
+    pub(super) fn prompt_pad(&self) -> Option<super::LastInput> {
+        use super::LastInput;
+        let pads = lock(&self.pads);
+        let mut kind = None;
+        for pad in pads.iter().flatten() {
+            if pad.is_playstation {
+                return Some(LastInput::PlayStationPad);
+            }
+            kind = Some(LastInput::Pad);
+        }
+        kind
+    }
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -308,9 +327,8 @@ impl Source for Sdl {
     }
 }
 
-/// Starts SDL on a thread of its own and, once its gamepads run and the pads
-/// there are open, the source over them; why not, when it does not start.
-pub(super) fn start() -> Result<Box<dyn Source>, String> {
+/// Return the shared snapshots after SDL's first enumeration on its own thread.
+pub(super) fn start() -> Result<Arc<Shared>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
@@ -326,10 +344,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
-            Ok(Box::new(Sdl {
-                shared,
-                packets: Packets::default(),
-            }))
+            Ok(shared)
         }
         Ok(Err(why)) => Err(why),
         Err(RecvTimeoutError::Timeout) => Err(format!(
@@ -674,6 +689,30 @@ mod tests {
             assert_eq!(prefer_hid(Mode::Auto, sdl), !sdl);
             assert_eq!(prefer_hid(Mode::Both, sdl), !sdl);
         }
+    }
+
+    #[test]
+    fn mapped_pads_are_visible_at_rest_and_follow_hotplug() {
+        use super::super::LastInput;
+        let shared = Arc::new(Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        });
+        let idle = Snapshot { id: 7, state: PadState::default(), down: 0, changes: 1, is_playstation: false };
+        assert_eq!(shared.prompt_pad(), None);
+        lock(&shared.pads)[2] = Some(idle);
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        let mut source = shared.source();
+        let (pad, id) = source.pad(2).unwrap();
+        assert_eq!(id, 7);
+        assert!(!pad.pressed());
+        lock(&shared.pads)[3] = Some(Snapshot { id: 8, is_playstation: true, ..idle });
+        assert_eq!(shared.prompt_pad(), Some(LastInput::PlayStationPad));
+        lock(&shared.pads)[3] = None;
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        lock(&shared.pads)[2] = None;
+        assert_eq!(shared.prompt_pad(), None);
+        assert!(source.pad(2).is_none());
     }
 
     #[test]

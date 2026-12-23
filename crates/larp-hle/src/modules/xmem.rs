@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -22,7 +22,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -32,6 +33,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
+
+mod lowmap;
 
 const MIB: usize = 1 << 20;
 
@@ -108,35 +111,88 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The title's 32-bit graphics heap (`XMemVirtualAlloc` of this size).
+const TITLE_LOW_HEAP: usize = 185 * MIB;
+
+/// What the cushion tries to take, in MiB, the biggest first.
+const CUSHION_MB: [usize; 4] = [512, 384, 256, 192];
+// The heap may ask for 2 MiB alignment, and the cushion starts anywhere on a
+// 64 KiB boundary: even the smallest must hold the heap after that.
+const _: () = assert!(CUSHION_MB[CUSHION_MB.len() - 1] * MIB >= TITLE_LOW_HEAP + 2 * MIB);
+
 /// Keep a contiguous range available for the title's 185 MiB graphics heap
-/// during device creation. Driver cache mappings can otherwise fragment the
-/// low 4 GiB even on a machine with ample RAM (DriifterSelf, LarpCity #736).
+/// during device creation. Mods, the title's image and driver cache mappings
+/// can otherwise fragment the low 4 GiB even on a machine with ample RAM
+/// (DriifterSelf, LarpCity #736).
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 
-/// A private reservation only. It has no commit charge or GPU bookkeeping.
-pub fn reserve_low4g_cushion() {
-    let mut held = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_some() {
-        return;
+/// Whether the log already says what takes the low addresses.
+static LOW4G_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// How [`reserve_low4g_cushion`] went. Logged apart from it: its first call
+/// comes before there is a log.
+#[must_use]
+pub struct CushionResult(Cushion);
+
+enum Cushion {
+    /// An earlier call's is still there.
+    Held,
+    Reserved(usize),
+    Failed(lowmap::LowMap),
+}
+
+impl CushionResult {
+    /// `when`: "at the start" or "before device creation".
+    pub fn log(&self, when: &str) {
+        match &self.0 {
+            Cushion::Held => {}
+            Cushion::Reserved(mb) => {
+                LOW4G_REPORTED.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    mb,
+                    "xmem: reserved low address space for 32-bit title allocations {when}"
+                );
+            }
+            Cushion::Failed(map) => {
+                LOW4G_REPORTED.store(true, Ordering::Relaxed);
+                tracing::warn!("xmem: could not reserve low address space {when}");
+                map.log();
+            }
+        }
     }
-    for mb in [512, 384, 256] {
-        if let Ok(at) = host_alloc(
+}
+
+/// A private reservation only. It has no commit charge or GPU bookkeeping.
+/// Called first of all when the title is to run, and once more before the
+/// device is made, which does nothing while the first one's is there.
+pub fn reserve_low4g_cushion() -> CushionResult {
+    CushionResult(reserve_cushion(&LOW4G_CUSHION, |mb| {
+        host_alloc(
             std::ptr::null_mut(),
             mb * MIB,
             MEM_RESERVE,
             PAGE_NOACCESS,
             ADDRESS_32BIT,
             0,
-        ) {
+        )
+    }))
+}
+
+fn reserve_cushion(
+    cushion: &Mutex<Option<usize>>,
+    mut allocate: impl FnMut(usize) -> Result<*mut c_void, u32>,
+) -> Cushion {
+    let mut held = cushion.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_some() {
+        return Cushion::Held;
+    }
+    for mb in CUSHION_MB {
+        if let Ok(at) = allocate(mb) {
             *held = Some(at as usize);
-            tracing::info!(
-                mb,
-                "xmem: reserved low address space for 32-bit title allocations"
-            );
-            return;
+            return Cushion::Reserved(mb);
         }
     }
-    tracing::warn!("xmem: could not reserve low address space before device creation");
+    Cushion::Failed(lowmap::LowMap::take())
 }
 
 fn host_alloc(
@@ -280,6 +336,13 @@ pub extern "system" fn XMemVirtualAlloc(
                 error,
                 "XMemVirtualAlloc: failed"
             );
+            if constrained
+                && flags & ADDRESS_32BIT != 0
+                && matches!(error, ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY)
+                && !LOW4G_REPORTED.swap(true, Ordering::Relaxed)
+            {
+                lowmap::LowMap::take().log();
+            }
             // SAFETY: restore the allocation error for the title after logging.
             unsafe { SetLastError(error) };
             return std::ptr::null_mut();
@@ -510,13 +573,17 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, and which of its pages are committed (a bit each, in order;
-/// `commit`; all of them from the start in a section committed whole): once
-/// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+struct Section {
+    handle: HANDLE,
+    /// One bit per page. Committing through any view commits it for all.
+    committed: Box<[std::sync::atomic::AtomicU64]>,
+    size: usize,
+    places: Mutex<Places>,
+    /// Alias pool pages are committed on access, not at mapping time.
+    pool: bool,
+    /// Only retained if both attempts to release the temporary view failed.
+    pending: Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+}
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -617,8 +684,8 @@ impl Section {
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
     fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.size / PAGE;
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
@@ -637,15 +704,23 @@ impl Section {
     }
 }
 
-// SAFETY: a section handle may be used from any thread.
+// SAFETY: a section handle may be used from any thread. The temporary
+// view is never dereferenced and only Drop retries its release.
 unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // SAFETY: the section owns this still-mapped view exclusively.
+        if let Some(view) = self.pending.take()
+            && unsafe { UnmapViewOfFile(view) } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, "physical pages: temporary view still mapped");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -815,6 +890,59 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn release_temporary_view(
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    unmap: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+    fallback: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
+    if unmap(view) != 0 || fallback(view) != 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    tracing::warn!(%error, "physical pages: retrying temporary view cleanup on section release");
+    Some(view)
+}
+
+fn commit_reserved_section(
+    handle: HANDLE,
+    size: usize,
+    pending: &mut Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+) -> std::io::Result<()> {
+    // SAFETY: the new section spans size bytes. Request a separate view
+    // in this process and keep it private until it is unmapped.
+    let process = unsafe { GetCurrentProcess() };
+    let view = unsafe {
+        MapViewOfFile3(
+            handle,
+            process,
+            std::ptr::null(),
+            0,
+            size,
+            0,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful mapping covers this entire range.
+    let committed = unsafe { VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE) };
+    let result = if committed.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: both calls use our view and the second only runs if the first failed.
+    *pending = release_temporary_view(
+        view,
+        |at| unsafe { UnmapViewOfFile2(process, at, 0) },
+        |at| unsafe { UnmapViewOfFile(at) },
+    );
+    result
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -829,12 +957,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // On Wine a SEC_COMMIT remap can briefly expose zeroed placeholder
+    // pages. SEC_RESERVE keeps them inaccessible until the view replaces
+    // them, so the gap handler can wait. Commit through a private view.
+    // Windows normally charges the whole section at creation. If the host
+    // cannot commit it all, fall back to committing pages as they are mapped.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -849,9 +976,25 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    static WINE_RESERVED: LazyLock<bool> = LazyLock::new(|| {
+        larp_gpu::runs_under_wine()
+            && larp_core::switch::word("LARP_WINE_RESERVED_PAGES", &["0", "1"]) != Some("0")
+    });
+    let reserved = pool || *WINE_RESERVED;
+    let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
+    let mut pending = None;
+    let whole = if pool || handle.is_null() {
+        false
+    } else if reserved {
+        commit_reserved_section(handle, size, &mut pending)
+            .inspect_err(|error| {
+                tracing::warn!(n, %error, "physical pages: committing reserved section on demand");
+            })
+            .is_ok()
+    } else {
+        true
+    };
+    if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -869,12 +1012,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        whole,
+        reserved = reserved || !whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section {
+        handle,
+        committed,
+        size,
+        places: Mutex::default(),
+        pool,
+        pending,
+    });
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1400,7 +1552,7 @@ fn map(
     let replace = || {
         larp_gpu::mapping_call(false, || unsafe {
             let view = MapViewOfFile3(
-                slice.section.0,
+                slice.section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1494,7 +1646,7 @@ fn map(
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
-    larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    larp_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     Ok(())
@@ -1506,10 +1658,10 @@ fn map(
 fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    if slice.section.pool {
         return Ok(());
     }
-    let committed = &slice.section.1;
+    let committed = &slice.section.committed;
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return Ok(());
     }
@@ -1838,6 +1990,105 @@ mod low4g_tests {
         }
         assert_eq!(errors.next(), None);
     }
+
+    #[test]
+    fn the_cushion_takes_the_biggest_that_fits_and_only_once() {
+        for (room, expected) in [(4096, 512), (512, 512), (511, 384), (383, 256), (255, 192), (192, 192)] {
+            let slot = Mutex::new(None);
+            let mut asked = Vec::new();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                if mb <= room { Ok((mb * MIB) as *mut c_void) } else { Err(ERROR_NOT_ENOUGH_MEMORY) }
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Reserved(mb) if mb == expected));
+            assert_eq!(*slot.lock().unwrap(), Some(expected * MIB));
+            // The second try leaves the first one's alone.
+            let first = asked.len();
+            let mut allocate = |mb: usize| {
+                asked.push(mb);
+                Err(ERROR_NOT_ENOUGH_MEMORY)
+            };
+            assert!(matches!(reserve_cushion(&slot, &mut allocate), Cushion::Held));
+            assert_eq!(asked.len(), first);
+        }
+        // Less than the title's heap needs is not worth holding.
+        let slot = Mutex::new(None);
+        let full = reserve_cushion(&slot, |mb| if mb < 192 { Ok(null_mut()) } else { Err(ERROR_NOT_ENOUGH_MEMORY) });
+        assert!(matches!(full, Cushion::Failed(_)));
+        assert!(slot.lock().unwrap().is_none());
+        // A failed first try leaves the second one free to succeed.
+        assert!(matches!(reserve_cushion(&slot, |mb| Ok((mb * MIB) as *mut c_void)), Cushion::Reserved(512)));
+    }
+
+    /// Reserves everything below 4 GiB but for one gap of at most `leave` MiB.
+    fn fill(leave: usize) {
+        let gap = (leave > 0).then(|| host_alloc(null_mut(), leave * MIB, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).unwrap());
+        let mut size = 1 << 30;
+        while size >= PAGE {
+            if host_alloc(null_mut(), size, MEM_RESERVE, PAGE_NOACCESS, LOW, 0).is_err() {
+                size /= 2;
+            }
+        }
+        if let Some(gap) = gap {
+            // SAFETY: releases the reservation made above.
+            assert_ne!(unsafe { VirtualFree(gap, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    /// The title's own request, with the biggest alignment it can ask for.
+    fn title_heap() -> *mut c_void {
+        XMemVirtualAlloc(null_mut(), TITLE_LOW_HEAP, MEM_RESERVE | PAGES_2M, LOW, PAGE_READWRITE)
+    }
+
+    /// Runs only as a process of its own ([`in_a_process_of_its_own`]).
+    #[test]
+    fn low4g_child() {
+        match std::env::var("LARP_TEST_LOW4G").as_deref() {
+            Ok("early") => {
+                let first = reserve_low4g_cushion();
+                assert!(matches!(first.0, Cushion::Reserved(_)));
+                // Mods, images and drivers take all the rest.
+                fill(0);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Held));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("smallest") => {
+                fill(192);
+                assert!(matches!(reserve_low4g_cushion().0, Cushion::Reserved(192)));
+                let heap = title_heap() as usize;
+                assert!(heap != 0 && heap % (2 * MIB) == 0 && heap + TITLE_LOW_HEAP <= 1 << 32);
+            }
+            Ok("late") => {
+                fill(150);
+                let Cushion::Failed(map) = reserve_low4g_cushion().0 else { panic!("there was room") };
+                let lines = map.lines();
+                assert!(lines[0].contains("biggest free gap 150.0 MB"), "{lines:?}");
+                assert!(lines[1].contains("Bottom-up ASLR "), "{lines:?}");
+                assert!(lines[2].contains(" MB private at 0x"), "{lines:?}");
+                assert!(title_heap().is_null());
+                // SAFETY: plain query; the title sees the reason, not the report's.
+                assert_eq!(unsafe { GetLastError() }, ERROR_NOT_ENOUGH_MEMORY);
+                println!("{}", lines.join("\n"));
+            }
+            _ => return,
+        }
+        println!("low4g child done");
+    }
+
+    #[test]
+    fn in_a_process_of_its_own() {
+        for case in ["early", "smallest", "late"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xmem::low4g_tests::low4g_child", "--nocapture"])
+                .env("LARP_TEST_LOW4G", case)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("low4g child done"), "{case}: {text}{errors}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1847,13 +2098,14 @@ mod joined_mapping_tests {
     // Only section identity is used. The static retains the inert handle
     // for the process lifetime, so even Drop makes no host calls.
     static SECTION: LazyLock<Arc<Section>> = LazyLock::new(|| {
-        Arc::new(Section(
-            std::ptr::null_mut(),
-            Box::default(),
-            32 * PAGE,
-            Mutex::default(),
-            false,
-        ))
+        Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            committed: Box::default(),
+            size: 32 * PAGE,
+            places: Mutex::default(),
+            pool: false,
+            pending: None,
+        })
     });
 
     #[test]
@@ -1999,6 +2251,36 @@ mod placeholder_tests {
     mod wine_sentinel;
 
     #[test]
+    fn temporary_view_retries_only_after_failed_unmaps() {
+        let mut byte = 0u8;
+        let view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: std::ptr::from_mut(&mut byte).cast(),
+        };
+        let pending = release_temporary_view(view, |_| 1, |_| panic!("already released"));
+        assert!(pending.is_none());
+        for released in [true, false] {
+            let mut tried = false;
+            let pending = release_temporary_view(
+                view,
+                |at| {
+                    assert_eq!(at.Value, view.Value);
+                    0
+                },
+                |at| {
+                    tried = true;
+                    assert_eq!(at.Value, view.Value);
+                    BOOL::from(released)
+                },
+            );
+            assert!(tried);
+            assert_eq!(
+                pending.map(|at| at.Value),
+                (!released).then_some(view.Value)
+            );
+        }
+    }
+
+    #[test]
     fn reused_reservation_prunes_both_edges_and_preserves_neighbors() {
         let mut phys = Physical::default();
         for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
@@ -2136,7 +2418,14 @@ mod placeholder_tests {
             };
             assert!(!handle.is_null());
             let committed = Box::new([AtomicU64::new(u64::MAX)]);
-            Arc::new(Section(handle, committed, size, Mutex::default(), false))
+            Arc::new(Section {
+                handle,
+                committed,
+                size,
+                places: Mutex::default(),
+                pool: false,
+                pending: None,
+            })
         }
 
         struct Reservation(usize);

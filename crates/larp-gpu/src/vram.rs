@@ -63,6 +63,9 @@ pub(crate) struct Settings {
     pub console: String,
     pub resolution: String,
     pub dlss_preset: String,
+    // Observations made before the RR selector used the automatic hint.
+    #[serde(default = "auto_rr")]
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub stream_budget: u64,
     pub card_budget: u64,
@@ -85,6 +88,10 @@ pub(crate) struct Settings {
     pub pro_detail: bool,
 }
 
+fn auto_rr() -> String {
+    "auto".into()
+}
+
 fn single_pass() -> String {
     "1x".into()
 }
@@ -101,6 +108,7 @@ impl Settings {
         Self {
             console: console.into(),
             resolution: output.into(),
+            rr_preset: auto_rr(),
             upscaler: get("upscaler"),
             upscaler_mode: get("upscaler_mode"),
             scaling_mode: get("scaling_mode"),
@@ -394,6 +402,7 @@ mod tests {
     fn legacy_observations_match_only_single_pass_settings() {
         let settings = Settings::from_choices("series-s", "1920x1080", |_| "default".into());
         let mut old = serde_json::to_value(&settings).unwrap();
+        assert_eq!(old.as_object_mut().unwrap().remove("rrPreset").unwrap(), "auto");
         old.as_object_mut().unwrap().remove("neuralRenderingPasses");
         assert_eq!(serde_json::from_value::<Settings>(old).unwrap(), settings);
         assert_eq!(settings.neural_rendering_passes, "1x");

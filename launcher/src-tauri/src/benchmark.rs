@@ -27,16 +27,27 @@ use crate::{
 const VERSION: &str = "0.7.3.post1";
 const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
 // Built from audited VIrage v0.7.3 source (commit 051e97ea + shutdown/warmup fixes)
-// and hosted directly on VODKA's own GitHub / git.gtahub.st releases.
+// and pinned to the GTA Hub release that ships this package.
 const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
 
-fn download_urls(version: &str) -> [String; 3] {
-    let asset = format!("{PACKAGE}.zip");
-    [
-        format!("https://github.com/skuza-oss/vodka/releases/download/v{version}/{asset}"),
-        format!("https://git.gtahub.st/skuza/vodka/releases/download/v{version}/{asset}"),
-        format!("https://github.com/skuza-oss/vodka/releases/latest/download/{asset}"),
-    ]
+const PACKAGE_URL: &str =
+    "https://git.gtahub.st/skuza/vodka/releases/download/v0.9.0/virage-v0.7.3.post1-win-x64.zip";
+
+fn package_redirect(url: &str) -> bool {
+    let Some((id, file)) = url.strip_prefix("https://lucia.st/git/skuza/vodka/v0.9.0/")
+        .and_then(|path| path.split_once('/')) else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && file == format!("{PACKAGE}.zip")
+}
+
+#[test]
+fn benchmark_package_only_accepts_its_gtahub_attachment() {
+    let target = format!("https://lucia.st/git/skuza/vodka/v0.9.0/18745/{PACKAGE}.zip");
+    assert!(package_redirect(&target));
+    assert!(!package_redirect(&target.replace("lucia.st", "example.org")));
+    assert!(!package_redirect(&target.replace("v0.9.0", "v0.9.1")));
+    assert!(!package_redirect(&target.replace(PACKAGE, "other")));
 }
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
@@ -63,6 +74,7 @@ const SNAPSHOT: &[&str] = &[
     "frame_pacing",
     "reflex",
     "frame_generator",
+    "ray_reconstruction",
     "hdr",
 ];
 
@@ -340,6 +352,15 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
     let staging = tempfile::tempdir_in(&tools)?;
     let client = reqwest::Client::builder()
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if matches!(attempt.previous(), [original] if original.as_str() == PACKAGE_URL)
+                && package_redirect(attempt.url().as_str())
+            {
+                attempt.follow()
+            } else {
+                attempt.error("Unexpected VIrage package redirect")
+            }
+        }))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(900))
@@ -348,23 +369,11 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
             crate::updater::CURRENT_VERSION
         ))
         .build()?;
-    let mut last_error = None;
-    let mut archive = None;
-    for url in download_urls(crate::updater::CURRENT_VERSION) {
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        match download(client.get(&url), cancel, &tools) {
-            Ok(Some(file)) => {
-                archive = Some(file);
-                break;
-            }
-            Ok(None) => return Ok(None),
-            Err(error) => last_error = Some(error),
-        }
+    if cancel.is_cancelled() {
+        return Ok(None);
     }
-    let Some(archive) = archive else {
-        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Downloading VIrage failed")));
+    let Some(archive) = download(client.get(PACKAGE_URL), cancel, &tools)? else {
+        return Ok(None);
     };
     zip::ZipArchive::new(archive)?.extract(staging.path())?;
     let unpacked = staging.path().join(PACKAGE);
@@ -521,6 +530,7 @@ fn settings_for_run(
         snapshot.insert(key.to_owned(), effective);
     }
     snapshot.insert("dlss_preset".into(), config.launch.dlss_preset.clone());
+    snapshot.insert("rr_preset".into(), config.launch.rr_preset.clone());
     snapshot
 }
 

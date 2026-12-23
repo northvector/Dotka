@@ -7,7 +7,7 @@ import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && [
   'profileLabel', 'profileEditBlocked', 'profileError', 'isBusyProcess', 'editProfile', 'runProfileAction',
   'flushPendingWrites', 'forkDefaultProfile', 'saveConfig', 'isLaunchModified', 'flushSettingWrites',
-  'reportSaveFailure',
+  'reportSaveFailure', 'manageProfile', 'editModProfile',
 ].includes(node.name.text))
 const script = launcherScript(handlers.map(node => node.getText()).join('\n'))
 
@@ -20,6 +20,8 @@ function fixture() {
     calls, select, boot: { defaultLaunch: { ...launch }, platform: {} },
     config: { activeProfile: 'Default', profiles: { 'profile 1': {} }, launch, paths: { dataDir: 'data' } },
     pendingSettingWrites: {}, values: {}, settingsRequest: 0, savingCount: 0,
+    definitions: new Map([['frame_rate', { inProfiles: true }], ['controller_speaker', { inProfiles: false }],
+      ['controller_remap_cross', { inProfiles: false }], ['controller_remap_circle', { inProfiles: false }]]),
     settingsQueue: Promise.resolve(), configQueue: Promise.resolve(), bindingsQueue: Promise.resolve(),
     window: { clearTimeout() {} }, document: { querySelectorAll: () => [select] },
     t: text => text, tx: text => text, el() {}, structuredClone,
@@ -70,6 +72,36 @@ test('changing Default forks on launch or INI edits, leaving global settings and
   await app.editProfile({ kind: 'select', name: 'Next' })
   assert.deepEqual(app.calls, ['save_config', 'save_settings', 'edit_profile', 'clear', 'render'])
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('controller settings stay out of profiles, so they leave Default alone and save once', async () => {
+  const app = fixture()
+  const saved = []
+  const invoke = app.invoke
+  app.invoke = async (command, args) => {
+    if (command === 'save_settings') saved.push(args.changes)
+    return invoke(command, args)
+  }
+  const save = async changes => {
+    app.calls.length = 0
+    app.pendingSettingWrites = changes
+    await app.flushSettingWrites()
+    return [...app.calls]
+  }
+  // The first remap: every button of its place, in one write.
+  const remap = { controller_remap_cross: 'circle', controller_remap_circle: 'cross' }
+  assert.deepEqual(await save(remap), ['save_settings'])
+  assert.deepEqual({ ...saved[0] }, remap)
+  assert.deepEqual(await save({ controller_speaker: 'off' }), ['save_settings'])
+  assert.deepEqual(await save({ frame_rate: 'default', controller_speaker: 'both' }), ['save_settings'])
+  assert.equal(app.config.activeProfile, 'Default')
+  // One that profiles carry among them, or one this launcher does not know.
+  for (const changes of [{ controller_speaker: 'off', frame_rate: '60' }, { newer: 'on' }]) {
+    app.config.activeProfile = 'Default'
+    assert.deepEqual(await save(changes), ['save_config', 'save_settings'])
+    assert.equal(app.config.activeProfile, 'Profile 2')
+    assert.deepEqual({ ...saved.at(-1) }, changes)
+  }
 })
 
 test('a queued save failure aborts the switch and leaves the original selection and Undo intact', async () => {
@@ -168,4 +200,39 @@ test('a profile swap waits for a machine-local DLL path still being validated on
   await swap
   assert.equal(path, 'new-local.dll')
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('mod switches queue behind saves, require delete confirmation and preserve config on rollback', async () => {
+  const app = fixture()
+  app.mods = { profiles: { active: 'Default', saved: ['Patrol'] } }
+  app.modsLocked = () => false
+  app.changeMods = async action => action()
+  app.profileText = app.t
+  app.config.launch.disableNativeMods = false
+  app.configQueue = Promise.resolve().then(() => app.calls.push('saved'))
+  app.invoke = async (command, { active, action, config }) => {
+    assert.equal(command, 'edit_mod_profile')
+    assert.equal(active, app.mods.profiles.active)
+    assert.equal(app.editingProfile, true)
+    assert.ok(!Object.hasOwn(config, 'modProfiles'))
+    app.calls.push(action.kind)
+    if (action.kind === 'select' && action.name === 'Default') throw Error('rollback')
+    return { launch: { disableNativeMods: action.kind !== 'delete' }, activeProfile: 'stale' }
+  }
+  await app.manageProfile('mods-select', 'Patrol')
+  assert.deepEqual(app.calls, ['saved', 'select'])
+  assert.equal(app.config.launch.disableNativeMods, true)
+  assert.equal(app.config.activeProfile, 'Default')
+  app.mods.profiles = { active: 'Patrol', saved: ['Default'] }
+  await assert.rejects(app.manageProfile('mods-select', 'Default'), /rollback/)
+  assert.equal(app.config.launch.disableNativeMods, true)
+  assert.equal(app.editingProfile, false)
+  app.confirmAction = async () => false
+  await app.manageProfile('mods-delete')
+  assert.deepEqual(app.calls, ['saved', 'select', 'select'])
+  app.confirmAction = async () => true
+  await app.manageProfile('mods-delete')
+  assert.equal(app.calls.at(-1), 'delete')
+  assert.equal(app.config.launch.disableNativeMods, false)
+  assert.equal(app.editingProfile, false)
 })

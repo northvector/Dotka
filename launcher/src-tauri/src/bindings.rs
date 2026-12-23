@@ -111,7 +111,6 @@ pub struct BindingsPayload {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bindings {
-    /// The Keybinds tab has no master switch. Preserve the user's INI setting.
     pub enabled: bool,
     pub sensitivity: f32,
     pub native_aim: bool,
@@ -121,6 +120,8 @@ pub struct Bindings {
     pub prompts: String,
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
+    /// `GasRiseMs`: milliseconds for held keyboard gas to reach full throttle (0 = off).
+    pub gas_rise_ms: u16,
     pub native_actions: bool,
     pub aircraft_bumper_yaw: bool,
     pub aircraft_tenkeyless: bool,
@@ -194,6 +195,7 @@ impl Default for Bindings {
             prompts: "auto".to_owned(),
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
+            gas_rise_ms: 0,
             native_actions: true,
             aircraft_bumper_yaw: false,
             aircraft_tenkeyless: false,
@@ -309,6 +311,9 @@ fn normalize_prompts(input: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The longest gas rise or fall the game accepts.
+const MAX_GAS_RAMP_MS: u16 = 5000;
 
 fn normalize_auto_center(input: &str) -> Option<&'static str> {
     match input.trim().to_ascii_lowercase().as_str() {
@@ -495,6 +500,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         prompts: defaults.prompts.clone(),
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
+        gas_rise_ms: defaults.gas_rise_ms,
         native_actions: defaults.native_actions,
         aircraft_bumper_yaw: defaults.aircraft_bumper_yaw,
         aircraft_tenkeyless: defaults.aircraft_tenkeyless,
@@ -579,6 +585,20 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
+            continue;
+        }
+        let rise = key.eq_ignore_ascii_case("GasRiseMs") || key.eq_ignore_ascii_case("gas_rise_ms");
+        let fall = key.eq_ignore_ascii_case("GasFallMs") || key.eq_ignore_ascii_case("gas_fall_ms");
+        if rise || fall {
+            let ms = val.parse::<u16>().ok()
+                .filter(|ms| *ms <= MAX_GAS_RAMP_MS)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid {key}"))?;
+            if rise {
+                b.gas_rise_ms = ms;
+            } else {
+                // INI-only. Preserve the exact spelling, value and comment on unrelated edits.
+                keep(raw_line);
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
@@ -722,6 +742,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
     b.vehicle_auto_center = normalize_auto_center(&b.vehicle_auto_center)
         .context("Vehicle auto-center must be auto, off, or on")?
         .to_owned();
+    ensure!(b.gas_rise_ms <= MAX_GAS_RAMP_MS, "Gas ramp must be 0 to {MAX_GAS_RAMP_MS} ms");
 
     let mut normalized_keys: BTreeMap<String, Vec<String>> = ACTION_KEYS
         .iter()
@@ -776,6 +797,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("Prompts = {}\n", b.prompts));
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
+    out.push_str(&format!("GasRiseMs = {}\n", b.gas_rise_ms));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
     if b.aircraft_bumper_yaw {
         out.push_str("AircraftBumperYaw = 1\n");
@@ -928,14 +950,25 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     // arbitrary INI lines as writable fields in the frontend payload.
     let mut extras = String::new();
     let clean = if let Some(bindings) = bindings {
-        let mut clean = validate_and_normalize(bindings)?;
         if !original.is_empty() {
-            clean.enabled = parse_with_extras(std::str::from_utf8(original)?, |line| {
+            let text = std::str::from_utf8(original)?;
+            let mut current = parse_with_extras(text, |line| {
                 extras.push_str(line);
                 extras.push('\n');
-            })?.enabled;
+            })?;
+            // A switch-only edit must leave custom maps and comments intact.
+            // Reparse because a file with no actions recovers defaults when enabled.
+            if current.enabled != bindings.enabled {
+                current.enabled = bindings.enabled;
+                let ini = set_enabled(text, bindings.enabled);
+                let updated = parse(&ini)?;
+                // A queued second toggle may already carry the restored defaults.
+                if current == bindings || updated == bindings {
+                    return persist_ini(path, updated, &ini, expected.digest.as_deref());
+                }
+            }
         }
-        clean
+        validate_and_normalize(bindings)?
     } else {
         // Reset keeps the on-disk switch even if other settings do not parse.
         let mut defaults = Bindings::default();
@@ -947,6 +980,28 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     write_bindings(path, clean, &extras, expected.digest.as_deref())
 }
 
+fn set_enabled(text: &str, enabled: bool) -> String {
+    let setting = format!("Enabled = {}", u8::from(enabled));
+    let body = text.trim_start_matches('\u{FEFF}');
+    let (bom, _) = text.split_at(text.len() - body.len());
+    let mut out = String::from(bom);
+    let mut found = false;
+    for line in body.split_inclusive('\n') {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Enabled")) {
+            out.push_str(&line.replacen(entry, &setting, 1));
+            found = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !found {
+        let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+        out.insert_str(bom.len(), &format!("{setting}{newline}"));
+    }
+    out
+}
+
 pub fn create_defaults(path: &Path) -> Result<()> {
     write_bindings(path, Bindings::default(), "", None).map(|_| ())
 }
@@ -954,6 +1009,10 @@ pub fn create_defaults(path: &Path) -> Result<()> {
 fn write_bindings(path: &Path, clean: Bindings, extras: &str, expected: Option<&str>) -> Result<BindingsPayload> {
     let mut ini = format_ini(&clean);
     ini.push_str(extras);
+    persist_ini(path, clean, &ini, expected)
+}
+
+fn persist_ini(path: &Path, clean: Bindings, ini: &str, expected: Option<&str>) -> Result<BindingsPayload> {
     let staged = settings::stage_write(path, ini.as_bytes())?;
     if let Some(expected) = expected {
         // F10 writes from another process, outside the launcher's settings lock.
@@ -1045,6 +1104,7 @@ mod tests {
         assert!(text.contains("Prompts = auto"));
         assert!(text.contains("KeyboardDriving = 1"));
         assert!(text.contains("VehicleAutoCenter = auto"));
+        assert!(text.contains("GasRiseMs = 0"));
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("AutoPadLayout = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
@@ -1110,6 +1170,49 @@ mod tests {
             assert!(!parse(&format!("{custom}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
             assert!(parse(&format!("{custom}\nauto_pad_layout = 1")).unwrap().auto_pad_layout);
         }
+    }
+
+    #[test]
+    fn toggling_enabled_creates_the_file_and_round_trips_both_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        for enabled in [false, true, false] {
+            let loaded = load(&path).unwrap();
+            let mut bindings = loaded.bindings.unwrap();
+            assert_ne!(bindings.enabled, enabled);
+            bindings.enabled = enabled;
+            let saved = edit(&path, &loaded.source, Some(bindings.clone())).unwrap();
+            let ini = fs::read_to_string(&path).unwrap();
+            assert!(ini.lines().any(|line| line == format!("Enabled = {}", u8::from(enabled))));
+            assert_eq!(saved.bindings, Some(bindings));
+            assert_eq!(load(&path).unwrap().bindings, saved.bindings);
+        }
+    }
+
+    #[test]
+    fn toggling_enabled_preserves_custom_ini_and_recovers_actionless_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        let body = "# Enabled = 1\r\nA = Enter # custom\r\n[Plugin]\r\nCustom = 42";
+        let bom = "\u{FEFF}";
+        fs::write(&path, format!("{bom}{body}")).unwrap();
+        let mut bindings = load(&path).unwrap().bindings.unwrap();
+        bindings.enabled = false;
+        save(&path, bindings).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 0\r\n{body}"));
+
+        fs::write(&path, format!("{bom}enabled=off # keep\r\n  ENABLED = 0")).unwrap();
+        let mut bindings = load(&path).unwrap().bindings.unwrap();
+        bindings.enabled = true;
+        let saved = save(&path, bindings.clone()).unwrap().bindings.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 1 # keep\r\n  Enabled = 1"));
+        assert_eq!(saved.keys, Bindings::default().keys);
+        assert_eq!(load(&path).unwrap().bindings.unwrap(), saved);
+
+        // Toggling again before the first reply arrives sends the original map.
+        bindings.enabled = false;
+        save(&path, bindings).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 0 # keep\r\n  Enabled = 0"));
     }
 
     #[test]
@@ -1399,14 +1502,43 @@ mod tests {
     }
 
     #[test]
+    fn gas_ramp_round_trips_and_keeps_the_fall_setting_the_ui_does_not_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "GasRiseMs = 100\nGasFallMs = 120\n").unwrap();
+        let mut b = load(&path).unwrap().bindings.unwrap();
+        assert_eq!(b.gas_rise_ms, 100);
+        b.invert_y = !b.invert_y;
+        let mut b = save(&path, b).unwrap().bindings.unwrap();
+        assert_eq!(b.gas_rise_ms, 100);
+        assert!(parse("GasFallMs = -1\n").is_err());
+        assert!(parse("gas_fall_ms = 5001\n").is_err());
+        assert!(parse("GasFallMs = slow\n").is_err());
+        assert!(parse("GasFallMs = 5000\n").is_ok());
+        b.gas_rise_ms = 400;
+        let saved = save(&path, b).unwrap().bindings.unwrap();
+        assert_eq!(saved.gas_rise_ms, 400);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("GasRiseMs = 400").count(), 1);
+        assert_eq!(text.matches("GasFallMs = 120").count(), 1, "unedited fall setting is kept");
+        assert!(parse("GasRiseMs = 5001\n").is_err());
+        assert!(parse("GasRiseMs = slow\n").is_err());
+        let mut too_long = saved;
+        too_long.gas_rise_ms = 5001;
+        assert!(save(&path, too_long).is_err());
+    }
+
+    #[test]
     fn editing_bindings_preserves_unknown_assignments_with_their_sections() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bindings.ini");
         fs::write(&path, "[Controls]\nA = Comma\n").unwrap();
-        let mut edited = load(&path).unwrap().bindings.unwrap();
-        edited.keys.insert("A".to_owned(), vec!["Enter".to_owned()]);
+        let loaded = load(&path).unwrap();
         let updated = "[Controls]\nEnabled = 0\nA = Comma\n[Plugin]\nCustom = 42 # keep\n";
         fs::write(&path, updated).unwrap();
+        assert_eq!(edit(&path, &loaded.source, loaded.bindings).unwrap_err().to_string(), CHANGED);
+        let mut edited = load(&path).unwrap().bindings.unwrap();
+        edited.keys.insert("A".to_owned(), vec!["Enter".to_owned()]);
         for _ in 0..2 {
             edited = save(&path, edited).unwrap().bindings.unwrap();
             assert!(!edited.enabled);

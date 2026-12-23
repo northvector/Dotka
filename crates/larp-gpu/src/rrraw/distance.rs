@@ -184,6 +184,7 @@ groupshared float3 sm_n[144];
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
+    RAW_GATE
     uint flat = gtid.y * 8u + gtid.x;
     bool boot_trace = (grid_width & 0x80000000u) != 0u;
     if (flat == 0u) {

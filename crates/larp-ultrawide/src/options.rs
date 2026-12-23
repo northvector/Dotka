@@ -219,17 +219,29 @@ fn load_ini(path: &std::path::Path) -> String {
     text
 }
 
-pub fn options() -> Options {
+/// VODKA: `screen` is the physical size of the display the game opens on; `None` = the primary one.
+pub fn options(screen: Option<(u32, u32)>) -> Options {
     let path = dll_dir().join(INI_NAME);
-    let mut o = parse(&load_ini(&path));
+    auto_size(parse(&load_ini(&path)), || match screen {
+        Some((w, h)) => in_range(w as i32, h as i32),
+        None => screen_size(),
+    })
+}
+
+fn auto_size(mut o: Options, screen: impl FnOnce() -> Option<(u32, u32)>) -> Options {
     if o.res.is_none() && o.auto_res {
-        o.res = screen_size();
+        o.res = screen();
         match o.res {
             Some((w, h)) => eprintln!("uw: auto_res: using the monitor's {w}x{h}"),
             None => eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone"),
         }
     }
     o
+}
+
+/// A monitor's size in pixels, if it is inside the range res_x/res_y accept.
+fn in_range(w: i32, h: i32) -> Option<(u32, u32)> {
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w as u32, h as u32))
 }
 
 /// Non-Windows: no monitor query; auto_res leaves the resolution alone.
@@ -255,7 +267,7 @@ fn screen_size() -> Option<(u32, u32)> {
         }
         size
     };
-    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w as u32, h as u32))
+    in_range(w, h)
 }
 
 fn parse(text: &str) -> Options {
@@ -313,6 +325,19 @@ mod tests {
         let before = unsafe { GetThreadDpiAwarenessContext() };
         let _ = screen_size();
         assert_ne!(unsafe { AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()) }, 0);
+    }
+
+    #[test]
+    fn auto_res_takes_the_screen_only_while_no_size_is_set() {
+        let sized = |text: &str, screen| auto_size(parse(text), || screen).res;
+        assert_eq!(sized("auto_res = true\n", Some((3440, 1440))), Some((3440, 1440)));
+        assert_eq!(sized("auto_res = true\n", None), None);
+        for text in ["auto_res =\n", "auto_res = true\nres_x = 2560\nres_y = 1080\n"] {
+            let kept = parse(text).res;
+            assert_eq!(auto_size(parse(text), || panic!("the screen is not needed")).res, kept);
+        }
+        assert_eq!(in_range(3440, 1440), Some((3440, 1440)));
+        assert_eq!((in_range(320, 200), in_range(-1, 1080), in_range(15360, 4320)), (None, None, None));
     }
 
     #[test]

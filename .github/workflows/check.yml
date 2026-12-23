@@ -33,6 +33,8 @@ jobs:
           node-version: '24'
       - name: Check issue attachment handling offline
         run: node --test scripts/tests/issue-logs.test.mjs
+      - name: Check the anti-malware comment guard offline
+        run: node --test scripts/tests/anti-malware.test.mjs
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
       - name: Check runtime and launcher

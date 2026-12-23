@@ -12,7 +12,6 @@
 mod options;
 mod patches;
 mod sys;
-mod tiles;
 mod window;
 
 pub use patches::enable_ui_plane;
@@ -52,7 +51,7 @@ fn resolve_options(custom: Option<(u32, u32)>, ini: impl FnOnce() -> options::Op
 /// title's folder, for the version check (its `MicrosoftGame.Config`).
 /// Call once, before the title is mapped.
 pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
-    start_at(dir, game_dir, None)
+    start_at(dir, game_dir, None, || None)
 }
 
 /// [`start`] uses VODKA's pools where they cover the ini settings. With
@@ -64,7 +63,15 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// `uw-options.ini` is then neither read nor made, and the back-buffer
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
-pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
+///
+/// `screen` answers the physical size of the display the game opens on, for
+/// `auto_res`; with `None` that is the primary one.
+pub fn start_at(
+    dir: PathBuf,
+    game_dir: Option<PathBuf>,
+    custom: Option<(u32, u32)>,
+    screen: impl FnOnce() -> Option<(u32, u32)>,
+) -> Started {
     let _ = std::fs::create_dir_all(&dir);
     let _ = sys::DIR.set(dir.clone());
     if let Some(game) = game_dir
@@ -73,7 +80,7 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
         set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
     }
     patches::restore_exe();
-    let o = resolve_options(custom, options::options);
+    let o = resolve_options(custom, || options::options(screen()));
     let ui = patches::ui_size(&o);
     if o.disable_upscaling != options::DisableUpscaling::Off {
         set_env("VICTORY_RENDER_SCALE", "1");

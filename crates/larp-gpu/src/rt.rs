@@ -927,13 +927,9 @@ const C_COPY_WITHOUT: usize = 8;
 const C_NO_MEMORY: usize = 9;
 const C_NO_LIST: usize = 10;
 const C_IN_PLACE: usize = 11;
-const C_DECODED: usize = 12;
-/// Geometries of vertex format 16 decoded, and their vertices.
-const C_POSITIONS: usize = 13;
-const C_POSITION_VERTICES: usize = 14;
-/// Decoder dispatches saved by sharing the preceding result in the same call.
+// Slots 12 and 13 were the decoder dispatch totals, now derived from the split.
 #[cfg(feature = "diagnostics")]
-static DECODES_REUSED: AtomicU64 = AtomicU64::new(0);
+const C_POSITION_VERTICES: usize = 14;
 /// The title's build, rehydrate and copy calls.
 const C_CALL_BUILDS: usize = 15;
 const C_CALL_REHYDRATES: usize = 16;
@@ -4013,6 +4009,8 @@ struct Job {
     /// Bottom level: where each geometry's triangles are in title memory, for the report.
     #[cfg(feature = "diagnostics")]
     sources: Vec<Source>,
+    #[cfg(feature = "diagnostics")]
+    decode_counts: decode_stats::Decodes,
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -4878,6 +4876,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
         sources: Vec::new(),
+        #[cfg(feature = "diagnostics")]
+        decode_counts: decode_stats::Decodes::default(),
     };
     if count == 0 {
         return Some(job);
@@ -5204,6 +5204,48 @@ mod compaction_tests {
     fn rt_policy(wine: bool, nvidia: bool) -> crate::vendor::HostPolicy {
         use crate::vendor::{HostPolicy, Vendor};
         HostPolicy::defaults(if nvidia { Vendor::Nvidia } else { Vendor::Amd }, 0, "", wine, || None)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn decode_counts_follow_resolved_blas_flags_and_reconcile() {
+        use super::{ALLOW_UPDATE, LastDecode, decode_stats};
+        use std::sync::atomic::AtomicU64;
+
+        let totals = decode_stats::Split::<AtomicU64>::default();
+        let policy = rt_policy(false, true);
+        let request = ALLOW_UPDATE | PERFORM_UPDATE;
+        let mut indices = LastDecode::default();
+        let mut positions = LastDecode::default();
+        let mut calls = 0;
+        let mut attempts = 0;
+        // Both jobs ask to refit. Only the second has a compatible source.
+        let matching = Some((false, true, ALLOW_UPDATE, 123));
+        for (source, views) in [(None, &[2][..]), (matching, &[2, 3][..])] {
+            for _ in 0..2 {
+                indices.output(1, [1; 5], 10 + attempts, || calls += 1);
+                attempts += 1;
+            }
+            for &view in views {
+                positions.output(view, [2; 4], 20 + attempts, || calls += 1);
+                attempts += 1;
+            }
+            let counts = decode_stats::Decodes {
+                indices: std::mem::take(&mut indices.counts),
+                positions: std::mem::take(&mut positions.counts),
+            };
+            let flags = resolved_build_flags(request, source, false, 123, &policy);
+            totals.record(flags & PERFORM_UPDATE != 0, &counts);
+        }
+        let split = totals.take();
+        let pair = |c: &decode_stats::Counts| (c.dispatches, c.reused);
+        assert_eq!(pair(&split.rebuilds.indices), (1, 1));
+        assert_eq!(pair(&split.rebuilds.positions), (1, 0));
+        assert_eq!(pair(&split.refits.indices), (0, 2));
+        assert_eq!(pair(&split.refits.positions), (1, 1));
+        let all = split.totals();
+        assert_eq!(all.indices.dispatches + all.positions.dispatches, calls);
+        assert_eq!(all.indices.reused + all.positions.reused, attempts - calls);
     }
 
     #[test]
@@ -5807,6 +5849,99 @@ mod indexed_table_tests {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod decode_stats {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Default)]
+    pub(super) struct Counts<T = u64> {
+        pub dispatches: T,
+        pub reused: T,
+    }
+
+    impl Counts<AtomicU64> {
+        fn add(&self, counts: &Counts) {
+            if counts.dispatches != 0 {
+                self.dispatches.fetch_add(counts.dispatches, Ordering::Relaxed);
+            }
+            if counts.reused != 0 {
+                self.reused.fetch_add(counts.reused, Ordering::Relaxed);
+            }
+        }
+
+        fn take(&self) -> Counts {
+            Counts {
+                dispatches: self.dispatches.swap(0, Ordering::Relaxed),
+                reused: self.reused.swap(0, Ordering::Relaxed),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Decodes<T = u64> {
+        pub indices: Counts<T>,
+        pub positions: Counts<T>,
+    }
+
+    impl Decodes<AtomicU64> {
+        fn take(&self) -> Decodes {
+            Decodes { indices: self.indices.take(), positions: self.positions.take() }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Split<T = u64> {
+        pub refits: Decodes<T>,
+        pub rebuilds: Decodes<T>,
+    }
+
+    impl Split<AtomicU64> {
+        pub(super) fn record(&self, updating: bool, counts: &Decodes) {
+            let bucket = if updating { &self.refits } else { &self.rebuilds };
+            bucket.indices.add(&counts.indices);
+            bucket.positions.add(&counts.positions);
+        }
+
+        pub(super) fn take(&self) -> Split {
+            Split { refits: self.refits.take(), rebuilds: self.rebuilds.take() }
+        }
+    }
+
+    impl Split {
+        pub(super) fn totals(&self) -> Decodes {
+            let sum = |a: &Counts, b: &Counts| Counts {
+                dispatches: a.dispatches + b.dispatches,
+                reused: a.reused + b.reused,
+            };
+            Decodes {
+                indices: sum(&self.refits.indices, &self.rebuilds.indices),
+                positions: sum(&self.refits.positions, &self.rebuilds.positions),
+            }
+        }
+    }
+
+    pub(super) static TOTALS: LazyLock<Split<AtomicU64>> = LazyLock::new(Split::default);
+
+    #[test]
+    fn decode_reports_accumulate_jobs_and_drain_each_counter_once() {
+        let totals = Split::<AtomicU64>::default();
+        let job = Decodes {
+            indices: Counts { dispatches: 1, reused: 2 },
+            positions: Counts { dispatches: 3, reused: 4 },
+        };
+        for updating in [true, false, true] {
+            totals.record(updating, &job);
+        }
+        let read = || {
+            let all = totals.take().totals();
+            [all.indices.dispatches, all.indices.reused, all.positions.dispatches, all.positions.reused]
+        };
+        assert_eq!(read(), [3, 6, 9, 12]);
+        assert_eq!(read(), [0; 4]);
+    }
+}
+
 /// The last output of one decoder in one recording call. All source refreshes
 /// precede this pass and only its private output buffer is written. Equal SRV
 /// addresses and *all* root constants therefore produce identical bytes. The
@@ -5814,20 +5949,31 @@ mod indexed_table_tests {
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
 #[derive(Default)]
-struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
+struct LastDecode<const N: usize> {
+    last: Option<(u64, [u32; N], u64)>,
+    // Drain per job without forgetting the output shared across jobs in this call.
+    #[cfg(feature = "diagnostics")]
+    counts: decode_stats::Counts,
+}
 
 impl<const N: usize> LastDecode<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.0
+        if let Some((old, params, output)) = self.last
             && old == source
             && params == constants
         {
             #[cfg(feature = "diagnostics")]
-            DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
+            {
+                self.counts.reused += 1;
+            }
             return output;
         }
         dispatch();
-        self.0 = Some((source, constants, next));
+        #[cfg(feature = "diagnostics")]
+        {
+            self.counts.dispatches += 1;
+        }
+        self.last = Some((source, constants, next));
         next
     }
 }
@@ -6034,10 +6180,13 @@ fn record_jobs(
                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     }
-                    C[C_DECODED].fetch_add(1, Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
                 at += decoded_indices(triangles);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                job.decode_counts.indices = std::mem::take(&mut indices.counts);
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
@@ -6055,11 +6204,15 @@ fn record_jobs(
                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     }
-                    C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
                     C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                job.decode_counts.positions = std::mem::take(&mut positions.counts);
             }
         }
         passes = true;
@@ -6163,6 +6316,12 @@ fn record_jobs(
                 flags &= !PERFORM_UPDATE;
             }
             let updating = flags & PERFORM_UPDATE != 0;
+            // Count work already recorded even if scratch or placement later fails.
+            // Both source compatibility and a fresh slab can force a full build.
+            #[cfg(feature = "diagnostics")]
+            if !job.top {
+                decode_stats::TOTALS.record(updating, &job.decode_counts);
+            }
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
@@ -6507,8 +6666,14 @@ fn record_jobs(
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            if build_log_take() {
-                tracing::info!("rt build: {}", describe_build(desc, scratch_size, result_size));
+            if let Some(n) = build_log_take() {
+                tracing::info!("rt build #{n}: {}", describe_build(desc, scratch_size, result_size));
+                // With device-removed data on, the report names the command
+                // after this marker `rt build #n`, matching the line above.
+                #[cfg(not(feature = "diagnostics"))]
+                l.note_program(|| build_marker(n));
+                #[cfg(feature = "diagnostics")]
+                l.note_op(|| build_marker(n));
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
@@ -6591,16 +6756,31 @@ fn parse_build_log(value: Option<&str>) -> u64 {
 
 const BUILD_LOG_DEFAULT: u64 = 256;
 
-/// Whether the next build is one `LARP_RT_BUILD_LOG` logs (counts it).
-fn build_log_take() -> bool {
+/// The number of the next build `LARP_RT_BUILD_LOG` logs (counts it), or
+/// `None` once the log is spent. Numbers start at 1 and run in the order
+/// the builds are logged, the same in the log line and the DRED marker.
+fn build_log_take() -> Option<u64> {
     static LEFT: OnceLock<AtomicU64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let left = LEFT.get_or_init(|| AtomicU64::new(parse_build_log(std::env::var("LARP_RT_BUILD_LOG").ok().as_deref())));
-    take_one(left)
+    take_numbered(left, &NEXT)
 }
 
 /// Counts one build off `left`; false, without a write, once it is zero.
 fn take_one(left: &AtomicU64) -> bool {
     left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+
+/// As [`take_one`], numbering each build taken from `next` (no number is
+/// used up once `left` is zero).
+fn take_numbered(left: &AtomicU64, next: &AtomicU64) -> Option<u64> {
+    take_one(left).then(|| next.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The DRED marker text before a logged build: device-removed reports list
+/// it with the command it precedes (`in_flight` in `host.rs`).
+fn build_marker(n: u64) -> String {
+    format!("rt build #{n}")
 }
 
 /// One line for a structure build as it is recorded: its level, flags,
@@ -6896,6 +7076,19 @@ mod build_batch_tests {
         assert!(!take_one(&left));
         assert!(!take_one(&left));
         assert_eq!(left.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn logged_builds_are_numbered_in_order_until_the_log_is_spent() {
+        use super::{build_marker, take_numbered};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = AtomicU64::new(2);
+        let next = AtomicU64::new(1);
+        assert_eq!(take_numbered(&left, &next), Some(1));
+        assert_eq!(take_numbered(&left, &next), Some(2));
+        assert_eq!(take_numbered(&left, &next), None);
+        assert_eq!(next.load(Ordering::Relaxed), 3);
+        assert_eq!(build_marker(2), "rt build #2");
     }
 
     #[test]
@@ -8589,6 +8782,10 @@ pub(crate) fn report(frames: f64) {
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
+    let decodes = decode_stats::TOTALS.take();
+    let totals = decodes.totals();
+    let refits = &decodes.refits;
+    let rebuilds = &decodes.rebuilds;
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
@@ -8608,8 +8805,8 @@ pub(crate) fn report(frames: f64) {
         per(C_REHYDRATES),
         per(C_COPIES),
         per(C_IN_PLACE),
-        per(C_DECODED),
-        per(C_POSITIONS),
+        totals.indices.dispatches as f64 / frames,
+        totals.positions.dispatches as f64 / frames,
         per(C_POSITION_VERTICES),
         per(C_UPDATE_WITHOUT),
         per(C_COPY_WITHOUT),
@@ -8634,7 +8831,20 @@ pub(crate) fn report(frames: f64) {
         lp(L_NO_GEOMETRY),
         lp(L_UNREADABLE),
         lp(L_TAKEN),
-        DECODES_REUSED.swap(0, Ordering::Relaxed) as f64 / frames,
+        (totals.indices.reused + totals.positions.reused) as f64 / frames,
+    );
+    tracing::debug!(
+        "  host ray tracing, BLAS decodes per frame (dispatches/reuses): \
+         refits packed indices {:.2}/{:.2}, positions {:.2}/{:.2}; \
+         full builds packed indices {:.2}/{:.2}, positions {:.2}/{:.2}",
+        refits.indices.dispatches as f64 / frames,
+        refits.indices.reused as f64 / frames,
+        refits.positions.dispatches as f64 / frames,
+        refits.positions.reused as f64 / frames,
+        rebuilds.indices.dispatches as f64 / frames,
+        rebuilds.indices.reused as f64 / frames,
+        rebuilds.positions.dispatches as f64 / frames,
+        rebuilds.positions.reused as f64 / frames,
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();

@@ -57,6 +57,21 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
+/// Listening for the controller button an action row is to be done with.
+#[derive(Debug)]
+struct PadRebind {
+    /// The row: one of [`catalog::PAD_ACTIONS`].
+    at: u8,
+    /// Wait for the Enter/Cross press that started listening to be released first.
+    wait_release: bool,
+    /// Buttons already down then are not the player's next press.
+    ignored: u16,
+    /// With nothing pressed by then, listening ends ([`PAD_WAIT`]).
+    deadline: Instant,
+}
+
+/// How long an action row listens for a button.
+const PAD_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 struct Rebind {
     control_idx: usize,
@@ -95,6 +110,13 @@ pub(super) struct Menu {
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
     rebind: Option<Rebind>,
+    pad_rebind: Option<PadRebind>,
+    /// The pad's buttons held at this poll, before any remap: a bit each in the
+    /// order remapping has.
+    pad_buttons: u16,
+    /// Whether controller buttons are drawn as a PlayStation pad's, as the
+    /// button prompts show them.
+    pad_look_ps: bool,
     armed: bool,
     held: u32,
     back_ids: [u64; BACK_PADS],
@@ -112,6 +134,8 @@ pub(super) struct Menu {
     stats: (Option<f32>, Option<Vram>),
     /// How each frame generator stands, sampled with `stats`.
     frame_gen: larp_gpu::dlssfg::Live,
+    /// Whether a PlayStation controller is connected (the DualSense tab).
+    playstation: bool,
 }
 
 impl Menu {

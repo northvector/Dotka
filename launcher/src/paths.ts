@@ -1,4 +1,5 @@
 import { gameTabPathKeys, pathFields, pathsReady } from './controls'
+import { refreshDisplays } from './displays'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { refreshBindings } from './pages/keybinds'
@@ -202,6 +203,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       state.settingsLoaded = false
       state.vramObserved = undefined
       state.values = {}
+      // The last used display is remembered beside the settings.
+      void refreshDisplays()
       await refreshSettings()
       if (previous) {
         setNotice(t('Data folder changed. Your earlier saves remain in "{0}". You can switch back on the Saves page.', previous))

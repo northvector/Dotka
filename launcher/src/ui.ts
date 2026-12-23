@@ -22,7 +22,7 @@ export function renderSwitch(kind: SwitchKind, key: string, label: string, check
   </span>`
 }
 
-type ChoiceKind = 'setting' | 'option' | 'kb-prompts' | 'kb-autocenter' | 'kb-sprint' | 'ui-scale' | 'log-filter'
+type ChoiceKind = 'setting' | 'option' | 'kb-prompts' | 'kb-autocenter' | 'kb-gasramp' | 'kb-sprint' | 'ui-scale' | 'log-filter'
 
 export function renderChoices(
   kind: ChoiceKind,

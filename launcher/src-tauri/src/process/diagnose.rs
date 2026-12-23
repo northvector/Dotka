@@ -66,6 +66,14 @@ fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The game's 32-bit memory did not fit below 4 GB. Nothing is wrong with the
+/// game files. Only says what to look at: Windows settings are the user's.
+pub(super) const LOW_MEMORY: &str = if crate::platform::WRAPPED {
+    "Something is using memory the game needs, so the game could not start. Try again without mods."
+} else {
+    "Something is using memory the game needs, so the game could not start. Check that Bottom-up ASLR and High-entropy ASLR are on in Windows Exploit protection, restart Windows, and try without mods."
+};
+
 pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
     let diagnostics = &report.diagnostics;
     let mut tail = diagnostics.fault.join("\n");
@@ -167,6 +175,8 @@ pub(super) fn diagnose_exit(
         Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
             card.message()
         }
+        // Keep the original diagnosis in launcher.log even when the UI offers recovery.
+        _ if diagnostics.low_memory_crash(kind, code, &tail) => LOW_MEMORY.to_owned(),
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
     };
     (message, startup, crash)
@@ -260,25 +270,73 @@ pub(super) fn loader_failure_header(tail: &str) -> Option<&str> {
 
 // hodenbaer (#1507). host::fail appends GetDeviceRemovedReason after the
 // operation and DRED, before any free-form debug message. Keep only the code.
-pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
+fn removal_field(header: &str) -> Option<&str> {
     let failure = header.strip_prefix("larp: host GPU failure: ")?;
     let mut fields = failure.split("; ").skip(1).take_while(|field| {
         !field.starts_with("debug layer:") && !field.starts_with("no debug layer messages")
     });
     let reason = fields.find_map(|field| field.strip_prefix("device removed: "))?;
-    // Require one complete HRESULT in the final field, even on localized hosts.
+    // The reason must be the final field before any debug output.
     if fields.next().is_some() {
         return None;
     }
+    Some(reason)
+}
+
+// Windows can split the localized description across two lines. Only
+// continue an unfinished removal field, up to the host's debug delimiter.
+// A quoted message, another diagnostic or a second fault is not a reason.
+pub(super) fn removal_continuation(header: &str, next: &str) -> Option<String> {
+    let first = removal_field(header)?;
+    // An enabled debug layer with no messages omits the suffix entirely.
+    let text = match next.split_once("; ") {
+        Some((text, suffix))
+            if suffix.starts_with("no debug layer messages") || suffix.starts_with("debug layer:") => text,
+        Some(_) => return None,
+        None => next,
+    };
+    if first.trim().is_empty()
+        || !header.ends_with(first)
+        || header.contains("; debug layer:")
+        || header.contains("; no debug layer messages")
+        || first.contains("0x")
+        || first.contains("0X")
+        || text.contains(':')
+    {
+        return None;
+    }
+    removal_code(text)
+}
+
+pub(super) fn removal_reason(tail: &str) -> Option<String> {
+    if let Some(header) = loader_failure_header(tail) {
+        return removal_code(removal_field(header)?);
+    }
+    let (header, rest) = tail.split_once('\n')?;
+    removal_continuation(header, loader_failure_header(rest)?)
+}
+
+fn removal_code(reason: &str) -> Option<String> {
     let (description, code) = reason.rsplit_once(" (0x")?;
     if description.trim().is_empty() || description.contains("0x") || description.contains("0X") {
         return None;
     }
-    match code {
-        "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
-        "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
-        _ => None,
+    let code = code.strip_suffix(')')?;
+    if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let code = u32::from_str_radix(code, 16).ok()?;
+    let name = match code {
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => return None,
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A_002B => "DXGI_ERROR_ACCESS_DENIED",
+        _ if code >> 16 == 0x887A => "HRESULT",
+        _ => return None,
+    };
+    Some(format!("{name} (0x{code:08X})"))
 }
 
 pub(super) fn diagnose_run(
@@ -303,7 +361,7 @@ pub(super) fn diagnose_run(
     // device reported a more specific reason for this failure.
     if kind == Kind::Play
         && hex == 0x887A_0005
-        && let Some(reason) = loader_failure_header(crash_tail).and_then(removal_reason)
+        && let Some(reason) = removal_reason(crash_tail)
     {
         return format!("GPU failure (0x887A0005). {reason}.");
     }
@@ -381,6 +439,8 @@ pub(super) fn diagnose_run(
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+            } else if module == "amd_fidelityfx_framegeneration_dx12.dll" {
+                "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
@@ -506,12 +566,23 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 }
 
 fn guest_code(tail: &str) -> Option<i32> {
-    if !crate::platform::WRAPPED {
-        return None;
+    crate::platform::WRAPPED.then(|| reported_code(tail)).flatten()
+}
+
+/// Whether the child ended with `full`. A Linux runner passes on only the
+/// low byte of the guest's status.
+pub(super) fn exited_with(code: Option<i32>, full: u32, wrapped: bool) -> bool {
+    code.is_some_and(|code| code as u32 == full || wrapped && code as u32 == full & 0xff)
+}
+
+/// The status the guest ended with, by its own report.
+fn reported_code(tail: &str) -> Option<i32> {
+    let header = tail.lines().next()?;
+    // d3d12x::host_gpu_failed always exits with DEVICE_REMOVED.
+    if header.starts_with("larp: host GPU failure: ") {
+        return Some(0x887A_0005_u32 as i32);
     }
-    let token = tail
-        .lines()
-        .next()?
+    let token = header
         .strip_prefix("unhandled exception 0x")?
         .split_whitespace()
         .next()?;
@@ -521,8 +592,45 @@ fn guest_code(tail: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
+mod fidelityfx_tests {
+    use super::*;
+
+    #[test]
+    fn identify_frame_generation_by_fault_site_only() {
+        let code = Some(0xC000_0005u32 as i32);
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let message = diagnose_run(Kind::Play, code, None, fault);
+        assert!(message.contains("FidelityFX Frame Generation"));
+        assert!(!message.contains("MFG-Unlocker"));
+        let stack = "larp: unhandled exception 0xc0000005 at other.dll+0x10\n#1 amd_fidelityfx_framegeneration_dx12.dll+0x29ae";
+        assert!(!diagnose_run(Kind::Play, code, None, stack).contains("FidelityFX"));
+    }
+}
+
+#[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn a_gpu_failure_behind_a_linux_runner_keeps_its_code() {
+        let tail = "larp: host GPU failure: device removed while checking relay fences; device removed: 0x887A0005; no debug layer messages";
+        let code = reported_code(tail);
+        assert_eq!(code, Some(0x887A_0005_u32 as i32));
+        // It used to read "Play ended with exit code 5 (0x00000005)".
+        assert!(diagnose_run(Kind::Play, code, None, tail).starts_with("GPU failure (0x887A0005)"));
+        assert_eq!(
+            reported_code("unhandled exception 0xc0000005 at a.dll+0x1"),
+            Some(0xC000_0005_u32 as i32)
+        );
+        assert_eq!(reported_code("title said: larp: host GPU failure: x"), None);
+        assert_eq!(reported_code(""), None);
+
+        const BREAK: u32 = 0x8000_0003;
+        assert!(exited_with(Some(BREAK as i32), BREAK, false));
+        assert!(exited_with(Some(3), BREAK, true));
+        assert!(!exited_with(Some(3), BREAK, false));
+        assert!(!exited_with(Some(5), BREAK, true) && !exited_with(None, BREAK, true));
+    }
 
     #[test]
     fn primary_exception_reads_only_the_last_unhandled_header() {

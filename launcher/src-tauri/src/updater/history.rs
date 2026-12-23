@@ -31,17 +31,10 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
     Ok(text)
 }
 
-fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
+fn fetch<T: DeserializeOwned>(suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(format!("{}{suffix}", source.api()));
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    } else {
-        request = request.header("Accept", "application/json");
-    }
-    let name = source.name();
+    let request = client.get(format!("{RELEASE_API}{suffix}")).header("Accept", "application/json");
+    let name = RELEASE_HOST;
     let response = request
         .send()
         .with_context(|| format!("Checking {name} for releases"))?;
@@ -54,7 +47,7 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
         .with_context(|| format!("Parsing {name} release metadata"))
 }
 
-fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+fn info(release: ReleaseMetadata, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
         !release.draft && !release.prerelease && stable(tag).is_some(),
@@ -64,13 +57,13 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         ensure!(
             tag == expected,
             "Requested {expected}, but {} returned {tag}",
-            source.name()
+            RELEASE_HOST
         );
     }
-    let page = source.page();
+    let page = RELEASE_PAGE;
     let release_url = format!("{page}/tag/{tag}");
     ensure!(release.html_url == release_url, "Unexpected release page");
-    let asset = |name: &str| -> Result<&GitHubAsset> {
+    let asset = |name: &str| -> Result<&ReleaseAsset> {
         let mut matches = release
             .assets
             .iter()
@@ -108,11 +101,11 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         asset_url: Some(zip.browser_download_url.clone()),
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
-        source: source.name().to_owned(),
+        source: RELEASE_HOST.to_owned(),
     })
 }
 
-pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
+pub(super) fn release(tag: Option<&str>) -> Result<UpdateInfo> {
     let suffix = match tag {
         Some(tag) => {
             ensure!(stable(tag).is_some(), "Invalid release tag");
@@ -120,19 +113,19 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
         }
         None => "/latest".to_owned(),
     };
-    info(source, fetch(source, &suffix)?, tag)
+    info(fetch(&suffix)?, tag)
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    first_available(|source| release(source, Some(tag))).with_context(|| format!("Could not verify {tag}"))
+    release(Some(tag)).with_context(|| format!("Could not verify {tag}"))
 }
 
-fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
+fn eligible(releases: Vec<ReleaseMetadata>) -> Vec<UpdateInfo> {
     let mut versions = std::collections::BTreeMap::new();
     for release in releases {
         if let Ok(version) = rollback_version(&release.tag_name)
-            && let Ok(info) = info(source, release, None)
+            && let Ok(info) = info(release, None)
         {
             versions.entry(version).or_insert(info);
         }
@@ -140,30 +133,8 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     versions.into_values().rev().collect()
 }
 
-fn list(source: Source) -> Result<Vec<UpdateInfo>> {
-    let suffix = match source {
-        Source::GitHub => "?per_page=100",
-        Source::Vodka | Source::Mirror => "?limit=100",
-    };
-    Ok(eligible(source, fetch(source, suffix)?))
-}
-
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    previous_releases_with(list)
-}
-
-fn previous_releases_with(mut fetch_list: impl FnMut(Source) -> Result<Vec<UpdateInfo>>) -> Result<Vec<UpdateInfo>> {
-    let mut answered = false;
-    let result = first_available(|source| {
-        let releases = fetch_list(source)?;
-        answered = true;
-        ensure!(!releases.is_empty(), "No eligible previous releases");
-        Ok(releases)
-    });
-    match result {
-        Err(_) if answered => Ok(Vec::new()),
-        other => other,
-    }
+    Ok(eligible(fetch("?limit=100")?))
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -229,19 +200,19 @@ pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()>
 mod tests {
     use super::*;
 
-    fn fixture(source: Source, tag: &str) -> GitHubRelease {
-        GitHubRelease {
+    fn fixture(tag: &str) -> ReleaseMetadata {
+        ReleaseMetadata {
             tag_name: tag.into(),
             name: None,
             body: None,
-            html_url: format!("{}/tag/{tag}", source.page()),
+            html_url: format!("{}/tag/{tag}", RELEASE_PAGE),
             draft: false,
             prerelease: false,
             assets: [ASSET_NAME, CHECKSUMS_NAME]
-                .map(|name| GitHubAsset {
+                .map(|name| ReleaseAsset {
                     name: name.into(),
                     size: 42,
-                    browser_download_url: format!("{}/download/{tag}/{name}", source.page()),
+                    browser_download_url: format!("{}/download/{tag}/{name}", RELEASE_PAGE),
                 })
                 .into(),
         }
@@ -269,18 +240,17 @@ mod tests {
 
     #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
-        let source = Source::GitHub;
         let mut input: Vec<_> = [
             "v0.4.15", "v0.5.0", "v0.4.15", "v0.4.10", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4",
         ]
-        .map(|tag| fixture(source, tag))
+        .map(|tag| fixture(tag))
         .into();
         input[4].draft = true;
         input[5].prerelease = true;
         input[6].assets.pop();
         input[7].assets.remove(0);
         assert_eq!(
-            eligible(source, input)
+            eligible(input)
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
@@ -289,32 +259,16 @@ mod tests {
     }
 
     #[test]
-    fn first_party_release_requires_exact_first_party_assets() {
-        let source = Source::Vodka;
-        let tag = "v0.9.0";
-        let release = info(source, fixture(source, tag), Some(tag)).unwrap();
-        assert_eq!(release.source, "git.vodka.build");
-        assert!(allowed_update_url(release.checksums_url.as_deref().unwrap()));
-        let mut bad = fixture(source, tag);
-        bad.assets[1].browser_download_url = cdn_zip(tag).unwrap();
-        assert!(info(source, bad, Some(tag)).is_err());
-    }
-
-    #[test]
     fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
         let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
-        let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
-        assert!(info(mirror, bad, Some(tag)).is_err());
-        let mut dup = fixture(mirror, tag);
-        dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+        assert!(info(fixture(tag), Some(tag)).is_ok());
+        assert!(info(fixture(tag), Some("v0.5.1")).is_err());
+        let mut bad = fixture(tag);
+        bad.assets[1].browser_download_url = format!("https://git.vodka.build/skuza/vodka/releases/download/{tag}/{CHECKSUMS_NAME}");
+        assert!(info(bad, Some(tag)).is_err());
+        let mut dup = fixture(tag);
+        dup.assets.push(fixture(tag).assets.remove(0));
+        assert!(info(dup, Some(tag)).is_err());
     }
 
     #[test]
@@ -339,44 +293,29 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://git.gtahub.st/skuza/vodka/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
                 json["body"] = serde_json::Value::Null;
             }
-            let mut release: GitHubRelease = serde_json::from_value(json).unwrap();
-            release.assets = fixture(Source::GitHub, "v0.5.0").assets;
-            let result = info(Source::GitHub, release, None).unwrap();
+            let mut release: ReleaseMetadata = serde_json::from_value(json).unwrap();
+            release.assets = fixture("v0.5.0").assets;
+            let result = info(release, None).unwrap();
             assert_eq!(result.release_name, "v0.5.0");
             assert_eq!(result.notes, "");
         }
     }
 
     #[test]
-    fn empty_history_falls_through_and_is_distinct_from_network_failure() {
-        let entries = previous_releases_with(|source| match source {
-            Source::Vodka => Ok(Vec::new()),
-            Source::GitHub => bail!("HTTP 451"),
-            Source::Mirror => Ok(vec![info(source, fixture(source, "v0.5.0"), None)?]),
-        }).unwrap();
-        assert_eq!(entries[0].source, Source::Mirror.name());
-        assert!(previous_releases_with(|_| Ok(Vec::new())).unwrap().is_empty());
-        assert!(previous_releases_with(|_| bail!("offline")).is_err());
-    }
-
-    #[test]
-    #[ignore = "Live read-only request to all release hosts"]
-    fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::Vodka, Source::GitHub, Source::Mirror] {
-            let history = list(source).unwrap();
-            let first = history.first().expect("no eligible versions");
-            let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
-            assert_eq!(first.asset_url, exact.asset_url);
-            assert_eq!(first.checksums_url, exact.checksums_url);
-            assert_eq!(first.asset_size, exact.asset_size);
-            println!("{source:?}: {} releases through {tag}", history.len());
-        }
+    #[ignore = "Live read-only request to GTA Hub"]
+    fn gtahub_history_and_exact_tags_are_usable() {
+        let history = previous_releases().unwrap();
+        let first = history.first().expect("no eligible versions");
+        let tag = format!("v{}", first.latest_version);
+        let exact = release(Some(&tag)).unwrap();
+        assert_eq!(first.asset_url, exact.asset_url);
+        assert_eq!(first.checksums_url, exact.checksums_url);
+        assert_eq!(first.asset_size, exact.asset_size);
     }
 }

@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
-use crate::tiles;
 
 pub type Patch = (usize, Vec<u8>, Vec<u8>);
 type Read<'a> = &'a dyn Fn(usize, usize) -> Option<Vec<u8>>;
@@ -99,6 +98,7 @@ fn fov_cave(scale: f64, orig: &[u8]) -> Vec<u8> {
 const SETVP: usize = 0x13CBCA0;
 const SETVP_CALLER: usize = 0x13CBB37;
 const GENERIC_INIT_RET: usize = 0x40421B0; // at [rsp+0xb0] on SetViewport entry
+const CAVE_END: usize = 0x5F40FF0; // end of the zero-filled .text tail
 const MENU_CAVE: usize = 0x5F40B00;
 // shortcut: the sidebar is recognised by wrapper fields +0x70/+0x74 (stable over three runs); if an update changes
 // them the submenus simply stay unscaled. A dead root is read from freed heap, which the game's pools keep mapped.
@@ -142,7 +142,7 @@ fn menu_cave(w: u32, h: u32, s: f64, state: usize) -> Vec<u8> {
     }
     c.extend(hex("56574883ec68e9")); // the replaced entry: push rsi; push rdi; sub rsp, 0x68
     c.extend(rel(SETVP + 6, MENU_CAVE + c.len() + 4));
-    assert!(c.len() <= DEVICE_SLOT - MENU_CAVE, "past the end of the .text page tail");
+    assert!(c.len() <= CAVE_END - MENU_CAVE, "past the end of the .text page tail");
     c
 }
 
@@ -421,18 +421,6 @@ fn loading_art() -> Vec<Patch> {
         (VIEW_UPDATE, hex(VIEW_ENTRY), jmp(VIEW_UPDATE, SHOWALL_CAVE, VIEW_ENTRY.len() / 2)),
         (SCALE_MODE_READ, hex("8b86f0000000"), jmp(SCALE_MODE_READ, SHOWALL_CAVE + mode_at, 6)),
     ]
-}
-
-/// Lighting past 4096 render px (tiles.rs), only for a render that wide: the game's D3D12XboxCreateDevice thunk jumps
-/// through a slot holding the mod's function instead of its import.
-const DEVICE_THUNK: usize = 0x5F3FD80;
-const DEVICE_SLOT: usize = 0x5F40FF0; // zero-filled .text tail, after MENU_CAVE
-
-fn lighting(o: &Options, native: bool, hook: u64) -> Vec<Patch> {
-    let Some((rx, _)) = o.res else { return vec![] };
-    if (if native { rx } else { rx * 2 / 3 }) <= 4096 { return vec![] }
-    let jmp = |to: usize| [hex("ff25"), rel(to, DEVICE_THUNK + 6).to_vec()].concat();
-    vec![(DEVICE_SLOT, vec![0; 8], hook.to_le_bytes().to_vec()), (DEVICE_THUNK, jmp(tiles::CREATE_DEVICE_IAT), jmp(DEVICE_SLOT))]
 }
 
 /// Patches that only exist in memory: the menu cave lives in the zero-filled tail of the last .text page,
@@ -1202,10 +1190,7 @@ pub fn memory_patcher(o: Options) {
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
                 }
                 let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
-                let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
+                let extra = memory_only(&o, hud_at, pages_at);
                 let extra_bad = differing(&extra, &read);
                 let plane = hud_at.filter(|_| extra_bad.is_empty() && plane_requested(&o));
                 let list = patch_list(&o, &read).map(|mut l| {
@@ -1222,7 +1207,6 @@ pub fn memory_patcher(o: Options) {
                         eprintln!("uw: the host went on without the patches; none made");
                         return;
                     }
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
                     for (at, _, new) in &list {
                         let (to, mut old) = (base.wrapping_add(*at), 0u32);
                         unsafe {
@@ -1428,14 +1412,6 @@ mod tests {
         let has = |c: &[u8], k: f32| c.windows(4).any(|w| w == k.to_le_bytes());
         let (a, b) = (super::menu_cave(3440, 1440, 1.5, 1), super::menu_cave(3440, 1440, 1.25, 1));
         assert!(has(&a, 1.5) && !has(&a, 1.25) && has(&b, 1.25) && !has(&b, 1.5));
-    }
-
-    #[test]
-    fn lighting_is_only_hooked_past_4096_render_px() {
-        let n = |w, native| super::lighting(&crate::options::Options { res: Some((w, 1440)), ..Default::default() }, native, 1).len();
-        assert_eq!((n(4096, true), n(4097, true), n(5120, false), n(6144, false), n(7680, false)), (0, 2, 0, 0, 2));
-        let p = super::lighting(&crate::options::Options { res: Some((5120, 1440)), ..Default::default() }, true, 1);
-        assert_eq!(p[1].1, super::hex("ff25923e8500"), "the thunk as the game has it");
     }
 
     #[test]

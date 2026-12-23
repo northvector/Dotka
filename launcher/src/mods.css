@@ -4,6 +4,30 @@
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
+.mods-page .mod-profiles { min-width: 0; }
+.mod-profile-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-block: 10px 6px;
+}
+.mod-profile-buttons .btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mod-profile-buttons .btn[aria-pressed=true] {
+  color: var(--bg);
+  background: var(--fg);
+  font-weight: 700;
+}
+.mod-profile-buttons .ghost { padding: 6px 9px; }
+.mod-profile-buttons #mods-new { background: transparent; border: 1px solid var(--fg-muted); }
+.mod-profile-buttons #mods-new:hover { background: var(--surface-hover); }
 .mods-page .card { min-width: 0; }
 .mod-head, .mod-row, .mod-folder, .mod-buttons {
   display: flex;
@@ -32,6 +56,44 @@
 .mod-warning { padding: 10px 12px; border-inline-start: 3px solid var(--warn); }
 .mod-warning summary { cursor: pointer; }
 .mod-buttons { flex-wrap: wrap; }
+.mod-entry { border-bottom: 1px solid var(--line); min-width: 0; }
+.mod-entry .mod-row { border: 0; padding-bottom: 2px; }
+.mod-source {
+  display: flex;
+  gap: 6px 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 0 12px 10px;
+  overflow-wrap: anywhere;
+}
+.mod-source .btn { max-width: 100%; height: auto; white-space: normal; text-align: start; }
+.mod-source .btn.ghost { padding: 3px 0; font-size: 13px; color: var(--fg-muted); }
+.mod-source .btn.ghost:hover { color: var(--accent); }
+.mod-source .mod-failure { color: var(--warn); }
+.mod-source .mod-current { color: var(--ok); }
+.mods-page .side-card > .btn { width: 100%; }
+.mods-page .side-card > p, .mod-manual > p { margin-block-start: 10px; }
+.mods-page .side-card .mod-buttons {
+  margin-block: 16px 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  gap: 8px;
+}
+.mods-page .side-card .mod-buttons .btn { flex: 1 1 auto; height: auto; white-space: normal; }
+.mod-manual summary { cursor: pointer; font-size: 14px; color: var(--fg-muted); }
+.mod-dialog label { display: grid; gap: 6px; margin-top: 16px; font-size: 14px; }
+.mod-dialog input {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  padding: 10px;
+  border-radius: var(--r);
+  width: 100%;
+}
+.mod-dialog input:focus { outline: 2px solid var(--accent); }
+.mod-dialog .version-actions { flex-wrap: wrap; }
 @media (max-width: 580px) {
   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
   .mod-row, .mod-folder { padding-inline: 6px; }

@@ -190,6 +190,11 @@ pub(crate) struct HostPolicy {
     pub tiled_alias_allowed: bool,
     pub whole_buffers: bool,
     pub limit_pager_budget: bool,
+    /// Request HIGH on committed writable targets. Raising already resident
+    /// targets under Wine was linked to NVIDIA driver lockups. Async residency
+    /// can still call vkSetDeviceMemoryPriorityEXT, and alias heaps keep their
+    /// own priority. LARP_RESIDENCY_ALIAS_POOL overrides both paths.
+    pub committed_target_priority: bool,
     pub drop_unbuilt_rt: bool,
     pub keep_blas_compaction: bool,
     pub full_tlas_builds: bool,
@@ -277,6 +282,11 @@ impl HostPolicy {
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
+            committed_target_priority: match setting("LARP_RESIDENCY_ALIAS_POOL").as_deref().map(str::trim) {
+                Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
+                Some(_) => true,
+                None => !nvidia_wine,
+            },
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
             full_tlas_builds: match setting("LARP_RT_FULL_TLAS").as_deref().map(str::trim) {
@@ -360,6 +370,7 @@ impl HostPolicy {
             (self.tiled_alias_allowed, "tiled-alias-allowed"),
             (self.whole_buffers, "whole-buffers"),
             (self.limit_pager_budget, "pager-cap"),
+            (!self.committed_target_priority, "default-target-residency"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
             (self.keep_blas_compaction, "blas-compaction"),
             (self.full_tlas_builds, "full-tlas-builds"),
@@ -659,6 +670,12 @@ fn affected_shadow_driver(umd: Option<u64>) -> bool {
         let revision = (version & 0xffff) as u32;
         revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn select_test_rtx(wine: bool) {
+    let policy = HostPolicy::detect(Vendor::Nvidia, 0x2484, "RTX 3070", wine, || None, |key| std::env::var(key));
+    assert!(HOST.set(policy).is_ok());
 }
 
 #[cfg(test)]
@@ -1002,7 +1019,32 @@ mod tests {
                 for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
+                assert_eq!(p.committed_target_priority, !(nv && wine));
             }
+        }
+    }
+
+    #[test]
+    fn committed_target_priority_defaults_off_only_on_nvidia_wine_and_respects_overrides() {
+        for (pci, wine, value, expected) in [
+            (NVIDIA, true, None, false),
+            (NVIDIA, true, Some(" 1 "), true),
+            (NVIDIA, true, Some("on"), true),
+            (NVIDIA, true, Some(" 0 "), false),
+            (NVIDIA, true, Some(" Off "), false),
+            (NVIDIA, true, Some(""), true),
+            (NVIDIA, false, None, true),
+            (NVIDIA, false, Some(" 0 "), false),
+            (NVIDIA, false, Some("OFF"), false),
+            (AMD, true, None, true),
+            (AMD, false, None, true),
+            (AMD, true, Some("off"), false),
+        ] {
+            let p = HostPolicy::detect(Vendor::from(pci), 0, "", wine, || None, |key| match key {
+                "LARP_RESIDENCY_ALIAS_POOL" => value.map(str::to_owned).ok_or(VarError::NotPresent),
+                _ => Err(VarError::NotPresent),
+            });
+            assert_eq!(p.committed_target_priority, expected, "pci={pci:#x} wine={wine} value={value:?}");
         }
     }
 

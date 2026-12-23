@@ -268,6 +268,23 @@ fn auto_resolution_overrides_only_a_different_console_default() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn only_play_gets_the_display_and_none_for_last_used() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    let id = r"\\?\DISPLAY#DEL41A8#uid1";
+    for (choice, expected) in [("last", None), ("no such value", None), ("primary", Some("primary")), (id, Some(id))] {
+        cfg.launch.game_display = choice.into();
+        let play = build(&LaunchContext, &cfg, root, Kind::Play, None, true, Some((1920, 1080))).unwrap();
+        assert_eq!(child_env(&play, "LARP_DISPLAY"), expected.map(std::ffi::OsStr::new), "{choice}");
+        let shaders = build(&LaunchContext, &cfg, root, Kind::Shaders, None, true, Some((1920, 1080))).unwrap();
+        assert_eq!(child_env(&shaders, "LARP_DISPLAY"), None);
+    }
+}
+
 #[test]
 fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
     let temp = tempfile::tempdir().unwrap();
@@ -703,8 +720,13 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
         (&[(RATE, "fast")], "xess", "4x", Some(4)),
         (&[(KIND, "XeSS"), (RATE, "4X")], "dlss", "off", Some(4)),
         (&[(KIND, "1")], "xess", "2x", None),
-        // For the generator 3 is not a number the game takes.
-        (&[(KIND, "3")], "fsr", "2x", None),
+        (&[(KIND, "3")], "fsr", "2x", Some(2)),
+        (&[(KIND, "3"), (RATE, "2x")], "dlss", "off", Some(2)),
+        (&[(KIND, "3")], "dlss", "off", None),
+        (&[(KIND, "3"), (XESS, "0")], "dlss", "2x", None),
+        // Invalid generator numbers leave the saved choice in place.
+        (&[(KIND, "5")], "xess", "2x", Some(2)),
+        (&[(KIND, "0")], "xess", "2x", Some(2)),
     ];
     for &(env, generator, multiplier, xess) in cases {
         let saved = Values::from([
@@ -944,6 +966,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.kept_mips_mb = Some(1024);
     launch.dstorage_cache_gb = Some(4);
     launch.gpu_crash_diagnostics = true;
+    launch.game_display = "primary".into();
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     let set: Vec<String> = child
         .get_envs()
@@ -961,6 +984,7 @@ fn every_key_prepare_command_sets_is_managed() {
         "LARP_D3D12_DRED",
         "LARP_DUALSENSE",
         "LARP_DS_SDL",
+        "LARP_DISPLAY",
     ] {
         assert!(
             set.iter().any(|k| k == key),

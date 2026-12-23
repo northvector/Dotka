@@ -28,3 +28,45 @@
 .kb-conflict, .kb-conflict .link-btn { color: var(--warn); font-size: 13px; font-weight: 650; }
 .kb-conflict .link-btn { text-decoration: underline; }
 .settings-group .kb-pills { max-inline-size: 280px; }
+.remap-note {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 4px 14px 10px;
+}
+.remap-note p {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+/* A controller action's buttons, drawn as on the pad in use. */
+.kb-pill:has(.pad-pill) {
+  height: auto;
+  min-height: 30px;
+}
+.kb-pill-key.pad-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 3px 8px;
+}
+.pad-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.pad-icon {
+  display: block;
+  flex: none;
+  width: auto;
+  height: 22px;
+}
+.pad-names {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

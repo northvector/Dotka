@@ -300,13 +300,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHARPENER",
     "LARP_SHARPEN_RCAS_TILE",
     "LARP_DLSS_PRESET",
+    "LARP_RR_PRESET",
     "LARP_XESS_FG",
     // The hosted ultrawide UI plane only changes the title's buffer layout.
     "LARP_UW_MAP",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_FRAME_PACING",
-    "LARP_FRAME_WAITABLE_TIMER",
+    "LARP_FRAME_WAITABLE_TIMER", "LARP_PRESENT_GATE",
     "LARP_FRAME_FLIP_CAP_ONLY",
     "LARP_FRAME_CATCH_UP",
     "LARP_FLIP_REBASE",
@@ -324,6 +325,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
+    // The controller's sound, haptics and connection, and which prompt icons
+    // follow it: none of them reaches a pipeline.
+    "LARP_PROMPTS_LIVE_SYMBOLS",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_BT_HAPTICS",
+    "LARP_DS_BT_BUFFER",
+    "LARP_DS_LINK",
+    "LARP_DS_GAME_AUDIO",
     "LARP_MNK_BINDINGS",
     "LARP_DS_TRIGGERS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -332,6 +342,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
+    "LARP_DUALSENSE",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
@@ -357,7 +368,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELUDE_UPLOADS",
     "LARP_COPY_QUEUE_PARALLEL",
     "LARP_COMPUTE_RUN",
-    "LARP_WINE_STATIC_SAMPLER_ORDER",
+    "LARP_WINE_STATIC_SAMPLER_ORDER", "LARP_WINE_RESERVED_PAGES",
     "LARP_DSTORAGE_STORE_ZLIB",
     "LARP_DSTORAGE_ZLIB_CAP_MB",
     "LARP_DSTORAGE_ZLIB_RECLAIM",
@@ -401,6 +412,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE_MIN",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
@@ -455,6 +468,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TURN_LIMIT",
     // Recovery from faults in the title's scripts (`larp-loader`).
     "LARP_SCRIPT_GUARD",
+    // Window placement only. Resolution and HDR still count separately.
+    "LARP_DISPLAY",
+    "LARP_WINDOW_MEMORY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1358,7 +1374,7 @@ mod tests {
         };
         for key in [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
-            "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_KEY", "LARP_COLOR_FILTER", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+            "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_PANEL_KEY", "LARP_COLOR_FILTER", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET", "LARP_RR_PRESET",
             "LARP_FG_SPIN_US", "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
@@ -1392,17 +1408,18 @@ mod tests {
             "LARP_RR_RAW", "LARP_RR_IN_ORDER", "LARP_RR_HOLD_FRAMES", "LARP_RR_RAW_KEEP", "LARP_RR_RAW_SPECMV",
             "LARP_RR_RAW_WORDS", "LARP_RR_RAW_FAULT",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_FIRST_BIND_LOCK",
-            "LARP_UW_MAP", "LARP_FRAME_RATE", "LARP_FRAME_PACING", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
+            "LARP_UW_MAP", "LARP_FRAME_RATE", "LARP_FRAME_PACING", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_GATE", "LARP_PRESENT_MAX_INFLIGHT",
             "LARP_SL_PRELOAD", "LARP_SWAPCHAIN_BUFFERS", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_INT8_DIR", "LARP_STREAMLINE_DIR", "LARP_DUALSENSE",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_CLEAN_EXIT", "LARP_CLEAN_EXIT_TIMEOUT_MS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE", "LARP_VIEW_CACHE_HOST_KEY",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
             "LARP_COMPUTE_RUN",
-            "LARP_WINE_STATIC_SAMPLER_ORDER",
+            "LARP_WINE_STATIC_SAMPLER_ORDER", "LARP_WINE_RESERVED_PAGES",
             "LARP_PRELUDE_UPLOADS", "LARP_COPY_QUEUE_PARALLEL", "LARP_HEAP_DIRECT", "LARP_HEAP_DIRECT_SHARDED",
             "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
             "LARP_DSTORAGE_ZLIB_RECLAIM",
@@ -1430,9 +1447,9 @@ mod tests {
             "LARP_MODS_DIR", "LARP_MODS_DIR_ONLY", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
-            "LARP_FSR_PATH_EXTRA",
+            "LARP_FSR_PATH_EXTRA", "LARP_STREAMLINE_DIR_EXTRA", "LARP_DUALSENSE_UNKNOWN",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
-            "LARP_UW_MAP_UNKNOWN", "LARP_FG_SPIN_US_EXTRA", "LARP_FRAME_RATE_UNKNOWN", "LARP_FRAME_PACING_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
+            "LARP_UW_MAP_UNKNOWN", "LARP_FG_SPIN_US_EXTRA", "LARP_FRAME_RATE_UNKNOWN", "LARP_FRAME_PACING_UNKNOWN", "LARP_PRESENT_GATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
@@ -1460,9 +1477,10 @@ mod tests {
             "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
+            "LARP_DISPLAY", "LARP_WINDOW_MEMORY",
             "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
             "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
-            "LARP_FRAME_WAITABLE_TIMER",
+            "LARP_FRAME_WAITABLE_TIMER", "LARP_PRESENT_GATE",
             "LARP_FRAME_FLIP_CAP_ONLY",
             "LARP_SAFECOPY_COMPACT",
             "LARP_DESCRIPTOR_SINGLE_PASS",
@@ -1663,6 +1681,25 @@ mod tests {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn controller_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_PROMPTS_LIVE_SYMBOLS", "LARP_DS_SPEAKER", "LARP_DS_SPEAKER_GAIN_DB", "LARP_DS_BT_HAPTICS",
+            "LARP_DS_BT_BUFFER", "LARP_DS_LINK", "LARP_DS_GAME_AUDIO",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
+            for value in ["0", "1", "both", "bluetooth", "-6"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{key}={value}");
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }

@@ -33,6 +33,9 @@ pub struct Hardware {
     /// NeuralHub is installed and runs DLSS on this Radeon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub radeon_dlss: bool,
+    /// Installed memory modules from SMBIOS; empty when unavailable.
+    #[serde(skip)]
+    pub(crate) memory_modules: Vec<crate::memory::MemoryModule>,
 }
 
 /// NeuralHub has no DLSS for RDNA 2 yet. Keep in step with `vendor::radeon_dlss`.
@@ -51,7 +54,7 @@ fn dlss_on_radeon_needs_neuralhub_and_a_supported_card() {
 }
 
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
-/// requested size the game reads the primary display itself, accepting the
+/// requested size the game reads the display it opens on itself, accepting the
 /// range of `auto_res` in larp-ultrawide's options.rs.
 pub(crate) fn ultrawide_display(ultrawide: bool, display: Option<(u32, u32)>) -> Option<(u32, u32)> {
     display.filter(|(width, height)| {
@@ -283,6 +286,7 @@ mod tests {
                 driver: None,
                 driver_version: None,
                 additional_adapters: vec![],
+                memory_modules: vec![],
             };
             let json = serde_json::to_value(hardware).unwrap();
             assert_eq!(json["gpu"].as_str(), name);

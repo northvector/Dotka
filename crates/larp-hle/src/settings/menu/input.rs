@@ -35,16 +35,21 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
-    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS], 0).0
 }
 
 /// Return full capture and the individual closing presses still hidden
 /// from gameplay together, using the same poll and connection identities.
-pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
+/// `buttons` are the pad's own, for binding an action row: a bit each in the
+/// order remapping has.
+pub(crate) fn input_with_pad_ids(
+    held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS], buttons: u16,
+) -> (bool, u32) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return (false, 0);
     };
+    s.menu.pad_buttons = buttons;
     let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
     (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
@@ -65,7 +70,7 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     pointer::cancel();
     let mut dirty = mouse::poll(s, None, now) | act(s, Action::Release, now);
     dirty |= std::mem::take(&mut s.menu.armed);
-    if s.menu.rebind.take().is_some() {
+    if s.menu.rebind.take().is_some() | s.menu.pad_rebind.take().is_some() {
         mnk::set_capturing_rebind(false);
         s.menu.report(Ok(()), "Rebind cancelled.");
         dirty = true;
@@ -119,6 +124,12 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     if s.menu.rebind.is_some() {
         let down = pointer::take().is_some_and(|p| p.down);
         let changed = capture(s, escape_pressed, held & CONFIRM != 0 || down, raw_vks);
+        view::refresh(s, now, changed);
+        return true;
+    }
+    if s.menu.pad_rebind.is_some() {
+        let down = pointer::take().is_some_and(|p| p.down);
+        let changed = capture_button(s, escape_pressed, held & CONFIRM != 0 || down, now);
         view::refresh(s, now, changed);
         return true;
     }
@@ -244,6 +255,39 @@ fn capture(s: &mut State, escape: bool, confirming: bool, raw_vks: &[u8]) -> boo
     true
 }
 
+/// The first controller button pressed after the one that started listening
+/// is what the row's action is done with, Circle too. Escape (`cancel`), or
+/// nothing pressed by the deadline, leaves it as it was.
+fn capture_button(s: &mut State, cancel: bool, confirming: bool, now: Instant) -> bool {
+    let buttons = s.menu.pad_buttons;
+    let Some(listen) = s.menu.pad_rebind.as_mut() else { return false };
+    let late = now >= listen.deadline;
+    if cancel || late {
+        s.menu.pad_rebind = None;
+        s.menu.repeat = None;
+        let said = if cancel { "Rebind cancelled." } else { "No button pressed in 5 seconds. Rebind cancelled." };
+        s.menu.report(Ok(()), said);
+        return true;
+    }
+    if listen.wait_release {
+        if !confirming {
+            listen.wait_release = false;
+            listen.ignored = buttons;
+        }
+        return false;
+    }
+    listen.ignored &= buttons;
+    let fresh = buttons & !listen.ignored;
+    if fresh == 0 {
+        return false;
+    }
+    let row = listen.at;
+    s.menu.pad_rebind = None;
+    s.menu.repeat = None;
+    change::bind_button(s, row, fresh.trailing_zeros() as usize);
+    true
+}
+
 pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     mnk::set_capturing_rebind(false);
     pointer::set_open(false);
@@ -255,6 +299,7 @@ pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     menu.shown = None;
     menu.sampled = None;
     menu.rebind = None;
+    menu.pad_rebind = None;
     menu.repeat = None;
     // Keep a failed save visible on reopening, including a flush on F10.
     menu.status = menu.status.take().filter(|s| s.problem);

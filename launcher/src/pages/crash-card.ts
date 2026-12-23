@@ -10,7 +10,7 @@ import { views } from '../views'
 export function renderCrashCard(crash: Crash): string {
   const status = crash.exceptionCode ?? crash.exitCode
   const code = status == null ? '' : '0x' + status.toString(16).toUpperCase().padStart(8, '0')
-  const details = [code, crash.faultingModule].filter(Boolean).join(' · ')
+  const details = [code, crash.removalReason, crash.faultingModule].filter(Boolean).join(' · ')
   const title = crash.confidence === 'unknown'
     ? tx('Possible cause · {0}', t(crash.likelyCause))
     : tx(crash.likelyCause)

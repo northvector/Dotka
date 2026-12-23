@@ -332,6 +332,7 @@ float neighbourhood_distance(uint2 texel, uint2 local, float hardware_depth, flo
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
+    RAW_GATE
     uint flat = gtid.y * 8u + gtid.x;
     if (flat == 0u) {
         tile_has_specular = 0u;

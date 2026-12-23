@@ -13,6 +13,7 @@
 pub mod canvas;
 pub mod geometry;
 pub mod notice;
+pub mod pad;
 pub mod perf;
 pub mod settings;
 pub mod text;

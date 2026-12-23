@@ -20,7 +20,7 @@ cd vodka
 ```
 
 3. If you have settings from an earlier Linux release, choose **Import settings** to bring them across or use the defaults. The original file stays unchanged. Choose the game executable, its folder or the parent of a `game/` subdirectory.
-4. Open **System** and select your **Runner**. Start with **Proton**, **Series S** and frame generation **Off**. Automatic discovery prefers the newest GE-Proton 11-16 or later, then older GE releases, then Proton Experimental. Under **Runner paths**, you can select the folder containing `proton` or the Wine executable and set a separate prefix for each runner.
+4. Open **System** and select your **Runner**. Start with **Proton**, **Series S** and frame generation **Off**. Automatic discovery prefers the newest GE-Proton 11-16 or later, then Proton Experimental, then older or unversioned GE releases. Under **Runner paths**, you can select the folder containing `proton` or the Wine executable and set a separate prefix for each runner.
 5. Select **Check setup**. If the compiler is missing, choose **Install shader compiler…**, review the Microsoft Windows SDK license and confirm the download. The launcher verifies the cabinet and DLL before installation. Check again to verify the files and paths.
 6. Use **Prepare shaders** before the first session. **Full** checks all available pipelines up front. **Balanced** checks compute and previously used graphics pipelines. **Fast** only translates shaders. The first run can take a while as umu initializes the prefix and downloads its Steam runtime.
 7. Choose **Play**. Close the game normally before exiting the launcher. Check **Logs** for skips or failures. Use **Copy** or **Open Logs Folder** and review personal paths before sharing.

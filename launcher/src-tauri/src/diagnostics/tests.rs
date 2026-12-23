@@ -9,6 +9,7 @@ pub(super) fn hardware_fixture() -> hardware::Hardware {
         driver: Some("UMD 32.0.15.7216".into()),
         driver_version: None,
         additional_adapters: vec![],
+        memory_modules: vec![],
         gpu: Some("Test GPU".into()),
         vendor_id: None,
         vram_bytes: Some(8 << 30),
@@ -52,6 +53,49 @@ fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
     hw.gpu = Some("Test GPU\nInjected".into());
     assert!(!startup_gpu_lines(&hw)[0].contains('\n'));
     assert!(build(&hw).contains("Driver: 32.0.15.7 (NVIDIA 500.07)"));
+}
+
+#[test]
+fn memory_report_lists_layout_and_each_module() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut hw = hardware_fixture();
+    hw.memory_modules = vec![
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL A".into(),
+            capacity_bytes: 16 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+        crate::memory::MemoryModule {
+            locator: "DIMM 0".into(),
+            bank: "P0 CHANNEL B".into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 2667,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        startup_memory_lines(&hw),
+        [
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4",
+            "RAM module: DIMM 0 | Bank: P0 CHANNEL B | 8192 MiB | 2667 MT/s | DDR4",
+        ]
+    );
+    let text = report(&Config::default(), temp.path(), &History::default(), 0, &hw);
+    assert!(
+        text.contains(
+            "Memory: 24 GB, 2 modules, 2 channels populated, 2667 MT/s\n\
+             RAM module: DIMM 0 | Bank: P0 CHANNEL A | 16384 MiB | 2667 MT/s | DDR4"
+        ),
+        "{text}",
+    );
+    assert!(text.contains("8192 MiB | 2667 MT/s | DDR4\nLogical cores: 8\n"), "{text}");
 }
 
 #[test]
@@ -224,6 +268,8 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     paths.game_dir = base.join("game");
     paths.larp_exe = base.join("vodka.exe");
     config.launch.mfg_unlocker = base.join("private-dll-name.dll");
+    config.launch.game_display = r"\\?\DISPLAY#private#uid1".into();
+    config.launch.game_display_name = "private monitor".into();
     let settings = settings::path(&paths.data_dir);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(
@@ -257,6 +303,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         "series-s",
         "upscaler_mode",
         "native",
+        "\"gameDisplay\":\"specific\"",
         "missing",
         "<GAME>",
         "<DATA>",

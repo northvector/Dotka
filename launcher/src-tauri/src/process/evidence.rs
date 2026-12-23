@@ -120,6 +120,30 @@ impl ArchiveFailure {
     }
 }
 
+/// Where this game build stops when its 32-bit graphics heap was refused.
+const LOW_HEAP_BREAKPOINT: u64 = 0x19f4f58;
+
+/// The runtime could not place 32-bit title memory: no room below 4 GB (error
+/// 8 or 14). Flag bit 2 marks those requests. A lower-case line, without its
+/// time.
+pub(super) fn low_memory_refused(trace: &str) -> bool {
+    let Some(fields) =
+        trace.strip_prefix("warn larp_hle::modules::xmem: xmemvirtualalloc: failed size=")
+    else {
+        return false;
+    };
+    let field = |name: &str| {
+        fields
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+    };
+    field("constrained") == Some("true")
+        && matches!(field("error"), Some("8" | "14"))
+        && field("flags")
+            .and_then(|flags| u64::from_str_radix(flags.strip_prefix("0x")?, 16).ok())
+            .is_some_and(|flags| flags & 4 != 0)
+}
+
 /// Loader stack locations, separate from free-form title output. The loader
 /// numbers frames consecutively from zero, including raw (unmapped) PCs.
 #[derive(Default, Clone)]
@@ -235,9 +259,13 @@ pub(super) struct Diagnostics {
     before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    // Only the immediately following stderr line may complete the HRESULT.
+    pending_removal: bool,
     pub(super) stack: FaultStack,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
+    /// The runtime printed that it does not know the selected executable.
+    pub(super) unknown_build: bool,
     pub(super) shader_pack_error: Option<String>,
     pub(super) terminal_backtrace: bool,
     pub(super) sdk: Option<SdkFailure>,
@@ -248,6 +276,10 @@ pub(super) struct Diagnostics {
     /// The waits for the graphics card, by their numbers, that the log last
     /// had as unfinished after most of the title's 30 seconds, and when.
     card_waits: Vec<(u64, Instant)>,
+    /// When the runtime last found no room for 32-bit title memory.
+    pub(super) low_memory: Option<Instant>,
+    /// When the latest fault in `fault` was reported.
+    pub(super) fault_at: Option<Instant>,
 }
 
 impl Diagnostics {
@@ -290,6 +322,10 @@ impl Diagnostics {
             self.preparation.observe(line);
             self.preparation.console_rejected |= rejected_console(lower);
         }
+        // A note for a load failure, never a fault by itself.
+        self.unknown_build |= kind == Kind::Play
+            && line.source == "stdout"
+            && line.text.starts_with("build          unknown (");
         // Faults and terminal errors only come from stderr. A delayed stdout
         // line must never replace them or hide a matching crash-file record.
         if line.source != "stderr" {
@@ -299,6 +335,7 @@ impl Diagnostics {
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
+        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
         // Keep the exception the title's crash reporter followed, not its
         // own breakpoint. The archive pair is still consumed once.
         let follows_fault = crash_reporter_breakpoint(trimmed)
@@ -349,6 +386,7 @@ impl Diagnostics {
                 _ => None,
             };
             self.fault.clear();
+            self.fault_at = Some(Instant::now());
             self.stack = FaultStack {
                 collecting: trimmed.starts_with("larp: unhandled exception "),
                 ..Default::default()
@@ -359,6 +397,11 @@ impl Diagnostics {
             } else {
                 line.text.trim().trim_start_matches("larp: ").to_owned()
             });
+        } else if continuation
+            && let Some(header) = self.fault.first()
+            && removal_continuation(header, &line.text).is_some()
+        {
+            self.fault.push(line.text.clone());
         } else if !self.fault.is_empty()
             && self.fault.len() < 9
             && trimmed.starts_with("title said:")
@@ -414,6 +457,9 @@ impl Diagnostics {
             .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
+            if low_memory_refused(trace) {
+                self.low_memory = Some(Instant::now());
+            }
         }
         self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.
@@ -527,7 +573,7 @@ impl Diagnostics {
     pub(super) fn archive_hint(&self, kind: Kind, code: Option<i32>) -> Option<&'static str> {
         // The title can spend several seconds writing its crash report.
         if kind != Kind::Play
-            || code.map(|c| c as u32) != Some(0x8000_0003)
+            || !exited_with(code, 0x8000_0003, crate::platform::WRAPPED)
             || self.archive_fault?.0.elapsed() > Duration::from_secs(15)
         {
             return None;
@@ -535,6 +581,29 @@ impl Diagnostics {
         let lower = self.fault.join("\n").to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
             .then_some(self.archive_fault?.1)
+    }
+
+    /// The game stopped itself because its 32-bit memory was refused: the
+    /// refusal, then a breakpoint in the game's own code, right after it or
+    /// at the place known for it.
+    pub(super) fn low_memory_crash(&self, kind: Kind, code: Option<i32>, tail: &str) -> bool {
+        let (Kind::Play, Some(code), Some(refused)) = (kind, code, self.low_memory) else {
+            return false;
+        };
+        let lower = tail.to_ascii_lowercase();
+        let site = match primary_exception(code as u32, &lower) {
+            Some((0x8000_0003, site)) => site,
+            None if code as u32 == 0x8000_0003 => fault_site(&lower, 0x8000_0003),
+            _ => None,
+        };
+        let fault_at = self.fault_at.unwrap_or_else(Instant::now);
+        !commit_failure(&lower)
+            && site.is_some_and(|(module, offset)| {
+                module.starts_with("larp-image-")
+                    && module.ends_with(".dll")
+                    && (offset == LOW_HEAP_BREAKPOINT
+                        || fault_at.saturating_duration_since(refused) <= Duration::from_secs(15))
+            })
     }
 
     pub(super) fn startup_error(

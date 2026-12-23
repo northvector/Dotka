@@ -201,6 +201,7 @@ fn empty_hardware() -> Hardware {
         driver: None,
         driver_version: None,
         additional_adapters: vec![],
+        memory_modules: Vec::new(),
     }
 }
 

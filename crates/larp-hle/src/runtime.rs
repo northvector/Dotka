@@ -128,6 +128,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Where the game window was last (`larp_gpu::windowplace`): beside
+    /// the settings.
+    pub fn window_file(&self) -> PathBuf {
+        self.storage.with_file_name("game-window.json")
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)

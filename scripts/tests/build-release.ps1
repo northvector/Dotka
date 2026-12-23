@@ -56,6 +56,13 @@ try {
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
+    Set-FixtureFile 'apps/larp/Cargo.toml' @'
+[package]
+name = "larp"
+version = "1.2.3-rc.1"
+[dependencies.example]
+version = "1.2.3"
+'@
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
     Set-FixtureFile $lock "version = 4`n[[package]]`n$package"
@@ -116,6 +123,9 @@ try {
     Set-FixtureShaderPackHash ''
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     $runtime = 'target/x86_64-pc-windows-msvc/release/ManifestFixture.exe'
+    $pdb = 'target/x86_64-pc-windows-msvc/release/vodka.pdb'
+    $symbols = "Cs1234Abcd_8larp_hle`0Cs0123456789abcdef_11larp_loader"
+    Set-FixtureFile $pdb $symbols
     Set-FixtureFile $runtime $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     $native = Join-Path $target 'linux launcher'
@@ -180,7 +190,7 @@ public class ManifestFixture {
         if (args.Length == 2 && args[0] == "show") {
             if (!System.IO.File.Exists(args[1])) return 24;
             if (System.AppDomain.CurrentDomain.BaseDirectory.Contains("stable-x86_64") &&
-                System.IO.File.ReadAllText(args[1]) == "profile") {
+                System.IO.File.ReadAllText(args[1]).StartsWith("profile")) {
                 System.Console.WriteLine("Total functions: 123");
                 return 0;
             }
@@ -207,7 +217,8 @@ public class ManifestFixture {
             Set-FixtureFile 'dist/tools/dxc.cmd' '@exit /b 0'
             function Set-Runner([string]$Name, [int]$ExitCode) {
                 $probe = '@>> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%'
-                Set-FixtureFile "dist/tools/$Name.cmd" "$probe`r`n@exit /b $ExitCode"
+                $check = '@if not "%npm_config_update_notifier%/%PNPM_UPDATE_NOTIFIER%"=="false/false" exit /b 26'
+                Set-FixtureFile "dist/tools/$Name.cmd" "$check`r`n$probe`r`n@exit /b $ExitCode"
             }
             $uiLog = Join-Path $bin 'ui.log'
             $calls = [Collections.Generic.List[string]]::new()
@@ -224,6 +235,7 @@ public class ManifestFixture {
                     '--print sysroot' { return $pinned }
                     '+stable --print sysroot' { return $stable }
                     '--version' { return 'rustc 1.98.1 (fixture)' }
+                    '+stable --version' { return 'rustc 1.100.1 (fixture)' }
                     default { throw "Unexpected rustc arguments: $args" }
                 }
             }
@@ -241,8 +253,11 @@ public class ManifestFixture {
                 $env:DXC = 'dxc.cmd'
                 Set-Runner pnpm 1
                 Set-Runner corepack 1
-                Set-FixtureFile 'dist/tools/merged data.profdata' 'profile'
+                $profileData = "profile`0Cs00000000_8larp_hle`0$symbols"
+                Set-FixtureFile 'dist/tools/merged data.profdata' $profileData
                 $pgo = @{ PgoProfdata = 'merged data.profdata'; AllowDirty = $true }
+                Assert-PackageFailure 'rustc 1\.98\.1.*LLVM 22.*-AllowSlowToolchain' $pgo -Fresh
+                $pgo.AllowSlowToolchain = $true
                 Assert-PackageFailure 'rustup component add llvm-tools --toolchain 1\.98\.1' $pgo -Fresh
                 foreach ($root in $pinned, $stable) {
                     $toolDir = Join-Path $root 'lib\rustlib\x86_64-pc-windows-msvc\bin'
@@ -254,30 +269,64 @@ public class ManifestFixture {
                 Assert-PackageFailure $diagnostic $pgo -Fresh
                 Set-FixtureFile 'dist/tools/invalid.profdata' 'invalid'
                 Assert-PackageFailure 'unsupported instrumentation profile format version$' @{
-                    PgoProfdata = 'invalid.profdata'; AllowDirty = $true
+                    PgoProfdata = 'invalid.profdata'; AllowDirty = $true; AllowSlowToolchain = $true
                 } -Fresh
+                $pgo.Toolchain = 'stable'
+                $metaFile = 'dist/tools/merged data.profdata.meta.json'
+                Set-FixtureFile $metaFile '{}'
+                Assert-PackageFailure 'PGO toolchain mismatch' $pgo -Fresh
+                $meta = @{ rustcVersion = 'rustc 1.100.1 (other)'; larpVersion = '1.2.3-rc.1' }
+                Set-FixtureFile $metaFile ($meta | ConvertTo-Json)
+                Assert-PackageFailure 'PGO toolchain mismatch.*other.*fixture' $pgo -Fresh
+                $meta.rustcVersion = 'rustc 1.100.1 (fixture)'
+                $meta.larpVersion = '1.2.3'
+                Set-FixtureFile $metaFile ($meta | ConvertTo-Json)
+                Assert-PackageFailure 'PGO version mismatch.*1\.2\.3-rc\.1' $pgo -Fresh
+                $meta.larpVersion = '1.2.3-rc.1'
+                Set-FixtureFile $metaFile ($meta | ConvertTo-Json)
                 if ($calls.Count -or [IO.File]::Exists($uiLog)) { throw 'PGO failure reached pnpm or Cargo.' }
                 Assert-PackageFailure 'Cannot run pnpm non-interactively' @{ AllowDirty = $true } -Fresh
                 if ($calls.Count -or ((Get-Content -LiteralPath $uiLog) -join ',') -cne '--version true 0,pnpm --version true 0') {
                     throw 'Failed probes did not stop before install and Cargo.'
                 }
                 Set-Runner corepack 0
+                # LLVM accepts the profile. A mismatch in either crate must still stop the build.
+                Remove-Item -LiteralPath (Join-Path $fixture $pdb)
+                Assert-PackageFailure 'Cannot verify PGO symbols: missing .*vodka\.pdb' $pgo -Fresh
+                Set-FixtureFile $pdb 'Cs1234Abcd_8larp_hle'
+                Assert-PackageFailure 'PGO symbol mismatch.*larp_loader' $pgo -Fresh
+                foreach ($crate in 'larp_hle', 'larp_loader') {
+                    $bad = if ($crate -eq 'larp_hle') {
+                        $symbols.Replace('Abcd', 'abcd') # Case is significant.
+                    } else {
+                        $symbols.Replace('abcdef', 'aaaaaa')
+                    }
+                    Set-FixtureFile $pdb $bad
+                    $calls.Clear()
+                    Assert-PackageFailure "PGO symbol mismatch.*$crate" $pgo -Fresh
+                    if ($calls.Count -ne 1 -or $calls[0] -notmatch '-p larp ' -or [IO.File]::ReadAllText($zip) -ne 'old zip') {
+                        throw "PGO symbol check ran at the wrong stage for $crate."
+                    }
+                }
+                Set-FixtureFile $pdb $symbols
                 foreach ($profileName in 'merged.profdata', 'merged data.profdata') {
                     Remove-Item -LiteralPath $uiLog
                     $direct = $profileName -eq 'merged data.profdata'
                     if ($direct) { Set-Runner pnpm 0 }
-                    Set-FixtureFile "dist/tools/$profileName" 'profile'
+                    Set-FixtureFile "dist/tools/$profileName" $profileData
                     $calls.Clear()
                     $record = [Collections.Generic.List[string]]::new()
                     try {
                         & $packager -TargetDir $target -SkipInstaller -AllowDirty -BuildId 'aaaaaaaaaaaa-20260101000000' `
-                            -Toolchain stable -PgoProfdata $profileName 6>&1 2>&1 |
+                            -Toolchain stable -PgoProfdata $profileName -WarningVariable warnings -WarningAction SilentlyContinue 6>&1 2>&1 |
                             Where-Object { "$_" -cmatch '^(Runtime build inputs: |Verified PGO profile )' } |
                             ForEach-Object { $record.Add("$_") }
                         throw 'Fresh build skipped the manifest check.'
                     } catch {
                         if ($_.Exception.Message -notmatch 'shader-key failed \(exit 23\)') { throw }
                     }
+                    $hasWarning = ($warnings -join ' ') -match 'Cannot verify the training compiler or larp version'
+                    if ($hasWarning -ne ($profileName -eq 'merged.profdata')) { throw "Unexpected PGO warnings: $warnings" }
                     $path = (Join-Path $bin $profileName).Replace('\', '/')
                     $flags = @('-C', 'target-cpu=x86-64-v3', '-C', "profile-use=$path")
                     $expected = if ($path -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }

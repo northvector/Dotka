@@ -1,11 +1,12 @@
 import type { ConfigFit } from '../../budget'
-import { graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
+import { customPreset, graphicsPresets, matchesPreset } from '../../graphics-presets'
 import { t } from '../../i18n'
 import { compactGpuName, displayChoice, el, formatChoiceLabel, formatSliderReadout, replaceContent, settingValue, tx } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderFitHint } from '../../vram-fit'
 import { settingCopy } from './copy'
+import { presetControls } from './presets'
 
 const customHint = 'Your own mix of the settings below.'
 
@@ -23,22 +24,10 @@ function verdict(fit: ConfigFit, preset?: string): string {
 }
 
 export function renderGraphicsTop(fit: ConfigFit): string {
-  const presets = graphicsPresets()
-  const current = presets.find(matchesPreset)
-  const history = presetHistory(current?.id)
-  const entry = current ?? presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')!
-  const pending = state.hardwarePending || !state.settingsLoaded
-  const art = (id: string) => `<canvas width="264" height="264" data-art="${id}" aria-hidden="true"></canvas>`
-  const hint = renderFitHint(fit) + (history?.undo && !history.undo.launch.console
-    ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset">${tx('Undo')}</button>` : '')
-  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${hint}</div>
-    <div class="looks" role="radiogroup" aria-label="${tx('Quality preset')}">
-      ${presets.map(item => `<button type="button" class="look" role="radio" id="graphics-${item.id}"
-        data-action="graphics-preset" data-profile="${item.id}" aria-checked="${item === current}"
-        tabindex="${item === entry ? 0 : -1}"${pending ? ' disabled' : ''}>${art(item.id)}<span>${tx(item.label)}</span></button>`).join('')}
-      <span class="look custom" role="radio" data-profile="custom" aria-disabled="true"
-        aria-checked="${!current && !pending}"><span>${tx('Custom')}</span></span>
-    </div>`
+  const { current, group, undo } = presetControls(false)
+  const label = fit.budget_gb ? `<div class="preset-label">${tx('Quality preset')}</div>` : ''
+  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${renderFitHint(fit)}${undo}</div>
+    ${label}${group}`
 }
 
 /** Describe a preset, or the player's own mix, in the side panel. */
@@ -47,16 +36,18 @@ export function showPreset(id?: string): void {
   if (!info) return
   const presets = graphicsPresets()
   const preset = id === 'custom' ? undefined : presets.find(item => item.id === id) ?? presets.find(matchesPreset)
-  document.querySelector('.setting-row.focused')?.classList.remove('focused')
-  const value = (key: string) => preset?.settings[key] ?? settingValue(key)
+  const saved = id === 'custom' && presets.some(matchesPreset) ? customPreset() : undefined
+  const value = (key: string) => preset?.settings[key] ?? saved?.settings[key] ?? settingValue(key)
   const textures = value('texture_detail')
   const facts: [string, string][] = [
-    ['upscaler_mode', formatChoiceLabel(preset ? value('upscaler_mode') : displayChoice('upscaler_mode'))],
+    ['upscaler_mode', formatChoiceLabel(preset || saved ? value('upscaler_mode') : displayChoice('upscaler_mode'))],
     ['texture_detail', formatChoiceLabel(textures === 'default' ? 'full' : textures)],
     ...['draw_scale', 'crowd_density', 'traffic_density'].map(key => [key, formatSliderReadout(key, value(key)).text] as [string, string]),
   ]
+  document.querySelector('.setting-row.focused')?.classList.remove('focused')
   info.dataset.preset = preset?.id ?? 'custom'
-  info.innerHTML = `<h2>${tx(preset?.label ?? 'Custom')}</h2><p>${tx(preset?.hint ?? customHint)}</p>
+  const hint = saved ? 'Restore custom settings' : preset?.hint ?? customHint
+  info.innerHTML = `<h2>${tx(preset?.label ?? 'Custom')}</h2><p>${tx(hint)}</p>
     <dl class="costs">${facts.map(([key, text]) => `<div><dt>${tx(settingCopy[key].label)}</dt><dd>${esc(text)}</dd></div>`).join('')}</dl>`
 }
 

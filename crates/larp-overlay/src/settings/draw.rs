@@ -173,6 +173,16 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
             let look = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
             widgets::button(c, t, control, text, look, pressed, selected);
         }
+        Control::Pad { buttons, look, listening } => {
+            let text = pad_text(buttons, *listening);
+            let look_of = if *listening { ButtonLook::Listening } else { ButtonLook::Key };
+            widgets::button(c, t, control, text, look_of, pressed, selected);
+            if text.is_empty() {
+                let wide = crate::pad::row_width(buttons, *look, PAD_ICON, PAD_GAP);
+                let x = control.center().x - wide / 2.0;
+                crate::pad::draw_row(c, x, control.center().y, PAD_ICON, PAD_GAP, buttons, *look);
+            }
+        }
         Control::Button(text) => widgets::button(c, t, control, text, ButtonLook::Plain, pressed, selected),
         Control::Fixed(value) => centred(c, control, value, VALUE, t.muted),
     }

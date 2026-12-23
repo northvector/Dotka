@@ -6,7 +6,7 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual bindings handlers against a simulated read-only game folder.
-const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'showProcessResult', 'handleProcessStatus']
+const names = ['bindingPaths', 'applyBindings', 'refreshBindings', 'persistBindings', 'handleBindingChange', 'showProcessResult', 'handleProcessStatus']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:bindings' })
@@ -34,6 +34,24 @@ function fixture() {
   script.runInNewContext(state)
   return { state, toolbar, calls, saved }
 }
+
+test('rapid keyboard and mouse toggles save each state against the preceding revision', async () => {
+  const { state } = fixture()
+  await state.refreshBindings()
+  const writes = []
+  state.invoke = (command, { expected, bindings }) => {
+    assert.equal(command, 'save_bindings')
+    writes.push([expected.digest, bindings.enabled])
+    return { source: { path: expected.path, digest: String(writes.length) }, bindings, error: null }
+  }
+  for (const checked of [false, true]) {
+    assert.ok(state.handleBindingChange({ dataset: { kbBool: 'enabled' }, checked }))
+    assert.equal(state.bindingsState.enabled, checked)
+  }
+  await state.bindingsQueue
+  assert.deepEqual(writes, [[null, false], ['1', true]])
+  assert.equal(state.bindingsState.enabled, true)
+})
 
 test('first edit shows and pins the fallback file, and reset reuses it', async () => {
   const { state, toolbar, calls, saved } = fixture()

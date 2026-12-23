@@ -72,6 +72,12 @@
   --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
 }
 
+:root[lang="vi"] {
+  /* The bundled Archivo subset lacks most Vietnamese letters, which would mix fonts inside words. */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+}
+
 html[dir="rtl"] {
   /* Archivo covers the Latin wordmark. Use local Arabic faces for the UI. */
   --font-sans: "Segoe UI", "Noto Sans Arabic", Tahoma, Arial, system-ui, sans-serif;
@@ -2159,11 +2165,6 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 /* Leave room for the localized Auto mode and its render dimensions. */
 .setting-control-cell.wide:has(#setting-upscaler_mode) { width: max-content; min-width: min(300px, 100%); }
 .quick-pair .seg-btn { padding-inline: 8px; }
-.preset-row .segmented { display: flex; width: 100%; }
-.preset-row .seg-btn { flex: 1 1 92px; }
-.preset-row .seg-btn small { display: block; font-weight: 500; }
-.preset-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; width: 100%; }
-.preset-info .link-btn:first-of-type { margin-inline-start: auto; }
 .quick-runtime {
   display: flex;
   align-items: center;

@@ -279,16 +279,19 @@ mod tests {
         std::fs::write(&path, "[picture]\nleft_stick_sensitivity = 25%\nright_stick_curve = quadratic\n").unwrap();
         crate::settings::load(path.clone());
         std::fs::remove_file(path).unwrap();
-        // With MNK disabled the known image publishes screen support only.
-        // Replace it before any lookup, without installing a mouse hook.
-        crate::mouselook::install_for(crate::mouselook::BUILD, 0x1_4000_0000);
+        // The known image publishes screen support. Replace it before any
+        // lookup, without a hook: with MNK disabled `install_for` would hook
+        // the map for the touchpad, in an image this test does not have.
+        crate::mouselook::set_screens(crate::mouselook::BUILD, 0x1_4000_0000);
         assert!(crate::mouselook::pad_screens_supported());
         assert!(!crate::mouselook::installed());
         crate::mouselook::install_for("unknown", usize::MAX);
         assert!(!crate::mouselook::pad_screens_supported());
         assert_eq!(read(crate::mouselook::pad_gameplay), PUSHED);
         assert_eq!(read(|| true), PadState { left_x: 0.25, right_y: -0.25, ..PUSHED });
-        assert_eq!(super::super::last_input(), Some(super::super::LastInput::Pad));
+        // W went down at the first poll; the pad has been pushed the same way
+        // since, which is no new press or move: the prompts stay on the keys.
+        assert_eq!(super::super::last_input(), Some(super::super::LastInput::KeyboardMouse));
         assert_eq!(read(|| false), PUSHED);
         // F10 captures the full push before response or Frame Warp.
         assert!(crate::settings::input(crate::settings::TOGGLE, true));

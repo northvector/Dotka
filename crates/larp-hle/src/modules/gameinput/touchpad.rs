@@ -11,6 +11,7 @@
 //! Configured by `LARP_DS_TOUCHPAD`:
 //! - `0` / `off`: disable capacitive touchpad features (physical click stays `VIEW`).
 //! - `map`: world-map 1-finger pan and 2-finger pinch-zoom only.
+//! - `swipes`: the gameplay D-pad swipes only.
 //! - `on` / `1` / `auto` (default): world-map pan/pinch-zoom plus gameplay 4-direction D-pad swipes.
 //! - `split`: everything in `on`, plus clicking the right half of the touchpad sends `MENU` while
 //!   clicking the left half (or clicking without touch) sends `VIEW`.
@@ -18,8 +19,33 @@
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use larp_game::settings::ControllerOption;
+
 use super::playstation::Sony;
-use super::{DOWN, LEFT, RIGHT, UP};
+use super::{
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VIEW, X, Y, options,
+};
+
+/// The pad's buttons in the menu's order: their bits, then L2 and R2.
+const BUTTONS: [(u32, bool, bool); 16] = [
+    (A, false, false),
+    (B, false, false),
+    (X, false, false),
+    (Y, false, false),
+    (LEFT_SHOULDER, false, false),
+    (RIGHT_SHOULDER, false, false),
+    (0, true, false),
+    (0, false, true),
+    (LEFT_STICK, false, false),
+    (RIGHT_STICK, false, false),
+    (UP, false, false),
+    (DOWN, false, false),
+    (LEFT, false, false),
+    (RIGHT, false, false),
+    (MENU, false, false),
+    (VIEW, false, false),
+];
 
 /// Touchpad surface dimensions in raw HID counts (`hid-playstation.c`).
 pub(super) const DS_WIDTH: u16 = 1920;
@@ -49,23 +75,72 @@ const SWIPE_MIN_Y: f32 = 0.32;
 const SWIPE_AXIS_RATIO: f32 = 1.6;
 const SWIPE_MAX_DURATION: Duration = Duration::from_millis(450);
 const SWIPE_COOLDOWN: Duration = Duration::from_millis(150);
+/// How long the finger stays after a swipe to hold its second button.
+const SWIPE_HOLD: Duration = Duration::from_millis(300);
+/// A held button is let go when no report says for so long that the finger is
+/// still there.
+pub(super) const HOLD_DURATION: Duration = Duration::from_millis(250);
+
+/// The swipes' options: what each presses, and what it holds down.
+const SWIPES: [(u32, ControllerOption, ControllerOption); 4] = [
+    (UP, ControllerOption::SwipeUp, ControllerOption::SwipeHoldUp),
+    (DOWN, ControllerOption::SwipeDown, ControllerOption::SwipeHoldDown),
+    (LEFT, ControllerOption::SwipeLeft, ControllerOption::SwipeHoldLeft),
+    (RIGHT, ControllerOption::SwipeRight, ControllerOption::SwipeHoldRight),
+];
+
+/// L2 and R2 among the buttons a swipe presses.
+const PULL_L2: u32 = 1 << 30;
+const PULL_R2: u32 = 1 << 31;
+
+/// The buttons of a choice: 1 to 16 in the menu's order, 0 none; `None` for
+/// what is not one.
+fn buttons_of(choice: f32) -> Option<u32> {
+    let at = (0.0..=BUTTONS.len() as f32).contains(&choice).then(|| choice.round() as usize)?;
+    Some(at.checked_sub(1).map_or(0, |at| {
+        let (buttons, l2, r2) = BUTTONS[at];
+        buttons | if l2 { PULL_L2 } else { 0 } | if r2 { PULL_R2 } else { 0 }
+    }))
+}
+
+/// What a swipe in `direction` presses, and what it holds down if the finger
+/// stays: its D-pad button and nothing unless chosen, and outside gameplay.
+fn actions(direction: u32, gameplay: bool) -> (u32, u32) {
+    let Some(&(_, press, hold)) = SWIPES.iter().find(|s| s.0 == direction && gameplay) else {
+        return (direction, 0);
+    };
+    let chosen = |option| options::chosen(option).and_then(buttons_of);
+    (chosen(press).unwrap_or(direction), chosen(hold).unwrap_or(0))
+}
+
+/// Adds a swipe's buttons to the pad's.
+pub(super) fn press(state: &mut PadState, buttons: u32) {
+    state.buttons |= buttons & !(PULL_L2 | PULL_R2);
+    if buttons & PULL_L2 != 0 {
+        state.left_trigger = 1.0;
+    }
+    if buttons & PULL_R2 != 0 {
+        state.right_trigger = 1.0;
+    }
+}
 
 /// Capacitive touchpad behavior (`LARP_DS_TOUCHPAD`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TouchpadMode {
     Off,
     MapOnly,
+    SwipesOnly,
     Full,
     Split,
 }
 
 impl TouchpadMode {
     pub(super) fn map_enabled(self) -> bool {
-        !matches!(self, Self::Off)
+        !matches!(self, Self::Off | Self::SwipesOnly)
     }
 
     pub(super) fn swipes_enabled(self) -> bool {
-        matches!(self, Self::Full | Self::Split)
+        matches!(self, Self::SwipesOnly | Self::Full | Self::Split)
     }
 
     pub(super) fn split_click(self) -> bool {
@@ -74,7 +149,7 @@ impl TouchpadMode {
 }
 
 pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
-    let Some(val) = raw.map(str::trim) else {
+    let Some(val) = raw.map(str::trim).filter(|val| !val.is_empty()) else {
         return TouchpadMode::Full;
     };
     if val == "0"
@@ -87,6 +162,9 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
     if val.eq_ignore_ascii_case("map") {
         return TouchpadMode::MapOnly;
     }
+    if val.eq_ignore_ascii_case("swipes") {
+        return TouchpadMode::SwipesOnly;
+    }
     if val.eq_ignore_ascii_case("split") {
         return TouchpadMode::Split;
     }
@@ -94,9 +172,27 @@ pub(super) fn parse_mode(raw: Option<&str>) -> TouchpadMode {
 }
 
 pub(super) fn mode() -> TouchpadMode {
+    match super::options::chosen(larp_game::settings::ControllerOption::Touchpad) {
+        Some(0.0) => return TouchpadMode::Off,
+        Some(1.0) => return TouchpadMode::MapOnly,
+        Some(3.0) => return TouchpadMode::SwipesOnly,
+        Some(_) => return TouchpadMode::Full,
+        None => {}
+    }
     static MODE: LazyLock<TouchpadMode> =
         LazyLock::new(|| parse_mode(std::env::var("LARP_DS_TOUCHPAD").ok().as_deref()));
     *MODE
+}
+
+/// The menu's Touchpad Sensitivity: 1 unless chosen.
+fn speed() -> f32 {
+    super::options::chosen(larp_game::settings::ControllerOption::TouchSpeed).map_or(1.0, |v| v.clamp(0.1, 5.0))
+}
+
+/// How much of the usual way a swipe has to go: less when more sensitive, but
+/// never so little that a resting thumb does it.
+fn swipe_share(speed: f32) -> f32 {
+    (1.0 / speed).clamp(0.5, 1.6)
 }
 
 /// One active capacitive finger contact decoded from a 4-byte Sony touch point.
@@ -234,8 +330,10 @@ pub(super) struct TouchOutput {
     pub map_pan: [f32; 2],
     /// World-map zoom delta in `WM_MOUSEWHEEL` units (120 = 1 notch).
     pub map_zoom: i32,
-    /// Virtual D-pad button bit triggered by a gameplay swipe, if any.
+    /// The buttons a gameplay swipe presses for a moment (for [`press`]), if any.
     pub pulse_buttons: u32,
+    /// The buttons held down for a finger that stayed after its swipe.
+    pub held_buttons: u32,
     /// True when the current context invalidated any active swipe pulse.
     pub clear_pulse: bool,
     /// True when `TouchpadMode::Split` maps the current physical touchpad click to `MENU`.
@@ -274,6 +372,17 @@ struct SwipeState {
     start_y: u16,
     started_at: Instant,
     consumed: bool,
+    stay: Option<Stay>,
+}
+
+/// A swipe that holds a button if its finger stays.
+#[derive(Clone, Copy, Debug)]
+struct Stay {
+    since: Instant,
+    /// What it presses if the finger goes before it holds.
+    short: u32,
+    hold: u32,
+    holding: bool,
 }
 
 /// Per-controller capacitive touchpad gesture and map-navigation state machine.
@@ -289,6 +398,10 @@ pub(super) struct TouchpadTracker {
     pinch: Option<PinchState>,
     swipe: Option<SwipeState>,
     cooldown_until: Option<Instant>,
+    /// A held button is to be let go with the next report.
+    let_go: bool,
+    /// The sensitivity; `None` is the menu's.
+    speed: Option<f32>,
 }
 
 impl TouchpadTracker {
@@ -300,6 +413,31 @@ impl TouchpadTracker {
         *self = Self::default();
     }
 
+    /// Forgets the swipe, and what it held down.
+    fn end_swipe(&mut self) {
+        self.let_go |= self.swipe.take().and_then(|s| s.stay).is_some_and(|stay| stay.holding);
+    }
+
+    /// `gameplay` is asked when a swipe is done, for what it presses.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn update_with(
+        &mut self,
+        mode: TouchpadMode,
+        packets: &TouchPackets,
+        touchpad_clicked: bool,
+        map_open: bool,
+        settings_open: bool,
+        now: Instant,
+        gameplay: impl Fn() -> bool,
+    ) -> TouchOutput {
+        let mut out = self.gestures(mode, packets, touchpad_clicked, map_open, settings_open, now, &gameplay);
+        if std::mem::take(&mut self.let_go) {
+            out.clear_pulse = true;
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub(super) fn update(
         &mut self,
         mode: TouchpadMode,
@@ -309,6 +447,20 @@ impl TouchpadTracker {
         settings_open: bool,
         now: Instant,
     ) -> TouchOutput {
+        self.update_with(mode, packets, touchpad_clicked, map_open, settings_open, now, || true)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn gestures(
+        &mut self,
+        mode: TouchpadMode,
+        packets: &TouchPackets,
+        touchpad_clicked: bool,
+        map_open: bool,
+        settings_open: bool,
+        now: Instant,
+        gameplay: &dyn Fn() -> bool,
+    ) -> TouchOutput {
         let mut out = TouchOutput::default();
         if mode == TouchpadMode::Off {
             return out;
@@ -316,7 +468,7 @@ impl TouchpadTracker {
         if settings_open {
             self.pan = None;
             self.pinch = None;
-            self.swipe = None;
+            self.end_swipe();
             self.locked_click_right = false;
             self.last_clicked = touchpad_clicked;
             self.last_map_open = map_open;
@@ -329,7 +481,7 @@ impl TouchpadTracker {
             self.last_map_open = map_open;
             self.pan = None;
             self.pinch = None;
-            self.swipe = None;
+            self.end_swipe();
             self.suppress_until_lift = true;
             out.clear_pulse = true;
         }
@@ -358,7 +510,7 @@ impl TouchpadTracker {
         if touchpad_clicked {
             self.pan = None;
             self.pinch = None;
-            self.swipe = None;
+            self.end_swipe();
             self.suppress_until_lift = true;
             return out;
         }
@@ -369,7 +521,10 @@ impl TouchpadTracker {
                 // All fingers lifted: re-arm gestures for the next touch.
                 self.pan = None;
                 self.pinch = None;
-                self.swipe = None;
+                if let Some(stay) = self.swipe.and_then(|s| s.stay).filter(|stay| !stay.holding) {
+                    out.pulse_buttons |= stay.short;
+                }
+                self.end_swipe();
                 self.suppress_until_lift = false;
                 self.was_multitouch = false;
                 continue;
@@ -380,7 +535,7 @@ impl TouchpadTracker {
             }
 
             if map_open && mode.map_enabled() {
-                self.swipe = None;
+                self.end_swipe();
                 if let Some(p1) = second {
                     self.pan = None;
                     self.handle_map_pinch(frame, p0, p1, &mut out);
@@ -393,9 +548,9 @@ impl TouchpadTracker {
                 self.pinch = None;
                 if second.is_some() {
                     self.was_multitouch = true;
-                    self.swipe = None;
+                    self.end_swipe();
                 } else if !self.was_multitouch {
-                    self.handle_gameplay_swipe(frame, p0, now, &mut out);
+                    self.handle_gameplay_swipe(frame, p0, now, gameplay, &mut out);
                 }
             }
         }
@@ -404,6 +559,7 @@ impl TouchpadTracker {
     }
 
     fn handle_map_pan(&mut self, frame: TouchFrame, pt: TouchPoint, out: &mut TouchOutput) {
+        let speed = self.speed.unwrap_or_else(speed);
         let w = f32::from(frame.width.saturating_sub(1).max(1));
         let h = f32::from(frame.height.saturating_sub(1).max(1));
         match self.pan.as_mut() {
@@ -415,16 +571,16 @@ impl TouchpadTracker {
                         pan.engaged = true;
                         pan.last_x = pt.x;
                         pan.last_y = pt.y;
-                        out.map_pan[0] += dx * MAP_PAN_SCALE;
-                        out.map_pan[1] += dy * MAP_PAN_SCALE;
+                        out.map_pan[0] += dx * MAP_PAN_SCALE * speed;
+                        out.map_pan[1] += dy * MAP_PAN_SCALE * speed;
                     }
                 } else {
                     let dx = (f32::from(pt.x) - f32::from(pan.last_x)) / w;
                     let dy = (f32::from(pt.y) - f32::from(pan.last_y)) / h;
                     pan.last_x = pt.x;
                     pan.last_y = pt.y;
-                    out.map_pan[0] += dx * MAP_PAN_SCALE;
-                    out.map_pan[1] += dy * MAP_PAN_SCALE;
+                    out.map_pan[0] += dx * MAP_PAN_SCALE * speed;
+                    out.map_pan[1] += dy * MAP_PAN_SCALE * speed;
                 }
             }
             _ => {
@@ -447,6 +603,7 @@ impl TouchpadTracker {
         p1: TouchPoint,
         out: &mut TouchOutput,
     ) {
+        let speed = self.speed.unwrap_or_else(speed);
         let scale = f32::from(frame.width.saturating_sub(1).max(1));
         let dist = ((f32::from(p1.x) - f32::from(p0.x)) / scale)
             .hypot((f32::from(p1.y) - f32::from(p0.y)) / scale);
@@ -457,12 +614,12 @@ impl TouchpadTracker {
                     if delta.abs() >= PINCH_DEADZONE {
                         pinch.engaged = true;
                         pinch.last_dist = dist;
-                        pinch.wheel_accum += delta * PINCH_WHEEL_SCALE;
+                        pinch.wheel_accum += delta * PINCH_WHEEL_SCALE * speed;
                     }
                 } else {
                     let delta = dist - pinch.last_dist;
                     pinch.last_dist = dist;
-                    pinch.wheel_accum += delta * PINCH_WHEEL_SCALE;
+                    pinch.wheel_accum += delta * PINCH_WHEEL_SCALE * speed;
                 }
                 let emit = pinch.wheel_accum.trunc() as i32;
                 if emit.abs() >= PINCH_WHEEL_MIN_STEP {
@@ -487,13 +644,21 @@ impl TouchpadTracker {
         frame: TouchFrame,
         pt: TouchPoint,
         now: Instant,
+        gameplay: &dyn Fn() -> bool,
         out: &mut TouchOutput,
     ) {
+        let speed = self.speed.unwrap_or_else(speed);
         let w = f32::from(frame.width.saturating_sub(1).max(1));
         let h = f32::from(frame.height.saturating_sub(1).max(1));
         match self.swipe.as_mut() {
             Some(swipe) if swipe.id == pt.id => {
                 if swipe.consumed {
+                    if let Some(stay) = swipe.stay.as_mut()
+                        && now.saturating_duration_since(stay.since) >= SWIPE_HOLD
+                    {
+                        stay.holding = true;
+                        out.held_buttons = stay.hold;
+                    }
                     return;
                 }
                 if now.saturating_duration_since(swipe.started_at) > SWIPE_MAX_DURATION {
@@ -507,26 +672,33 @@ impl TouchpadTracker {
                 let dy = (f32::from(pt.y) - f32::from(swipe.start_y)) / h;
                 let adx = dx.abs();
                 let ady = dy.abs();
-                let button = if adx >= SWIPE_MIN_X && adx >= ady * SWIPE_AXIS_RATIO {
+                let button = if adx >= SWIPE_MIN_X * swipe_share(speed) && adx >= ady * SWIPE_AXIS_RATIO {
                     if dx > 0.0 { RIGHT } else { LEFT }
-                } else if ady >= SWIPE_MIN_Y && ady >= adx * SWIPE_AXIS_RATIO {
+                } else if ady >= SWIPE_MIN_Y * swipe_share(speed) && ady >= adx * SWIPE_AXIS_RATIO {
                     if dy < 0.0 { UP } else { DOWN }
                 } else {
                     0
                 };
                 if button != 0 {
-                    out.pulse_buttons |= button;
+                    let (short, hold) = actions(button, gameplay());
+                    if hold == 0 {
+                        out.pulse_buttons |= short;
+                    } else {
+                        swipe.stay = Some(Stay { since: now, short, hold, holding: false });
+                    }
                     swipe.consumed = true;
                     self.cooldown_until = Some(now + SWIPE_COOLDOWN);
                 }
             }
             _ => {
+                self.end_swipe();
                 self.swipe = Some(SwipeState {
                     id: pt.id,
                     start_x: pt.x,
                     start_y: pt.y,
                     started_at: now,
                     consumed: false,
+                    stay: None,
                 });
             }
         }
@@ -574,6 +746,12 @@ mod tests {
         r
     }
 
+    /// The swipes' choices are one for the process: these tests take turns.
+    fn swipes() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn parse_mode_handles_all_values_and_defaults_to_full() {
         assert_eq!(parse_mode(None), TouchpadMode::Full);
@@ -583,6 +761,7 @@ mod tests {
         assert_eq!(parse_mode(Some(" 0 ")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("OFF")), TouchpadMode::Off);
         assert_eq!(parse_mode(Some("map")), TouchpadMode::MapOnly);
+        assert_eq!(parse_mode(Some("Swipes")), TouchpadMode::SwipesOnly);
         assert_eq!(parse_mode(Some("Split")), TouchpadMode::Split);
     }
 
@@ -658,6 +837,7 @@ mod tests {
 
     #[test]
     fn ds4_zero_count_clears_stale_right_half_touch_before_split_click() {
+        let _swipes = swipes();
         let t0 = Instant::now();
 
         let ds4_usb = |touch: Option<(u8, u16, u16)>| {
@@ -755,6 +935,7 @@ mod tests {
 
     #[test]
     fn gameplay_swipes_emit_dpad_pulses_and_reject_brushes_or_slow_drags() {
+        let _swipes = swipes();
         let mut tracker = TouchpadTracker::new();
         let t0 = Instant::now();
 
@@ -803,8 +984,130 @@ mod tests {
         );
     }
 
+    /// A finger on the touchpad at (x, y), or none, after some milliseconds.
+    type Step = (u64, Option<(u8, u16, u16)>);
+
+    /// For the tests that choose actions: one at a time, with nothing chosen
+    /// before and after.
+    struct Alone(#[expect(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    fn forget_choices() {
+        for (_, press, hold) in SWIPES {
+            options::set(press, None);
+            options::set(hold, None);
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            forget_choices();
+        }
+    }
+
+    fn alone() -> Alone {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        forget_choices();
+        Alone(guard)
+    }
+
+    /// What the pad has pressed after each step, and whether it let go.
+    fn play(tracker: &mut TouchpadTracker, from: Instant, steps: &[Step], gameplay: bool) -> Vec<(u32, bool)> {
+        steps
+            .iter()
+            .map(|&(at, finger)| {
+                let packets = parse_report(Sony::DualSense, &ds_usb_report(finger, None), false);
+                let now = from + Duration::from_millis(at);
+                let out = tracker.update_with(TouchpadMode::Full, &packets, false, false, false, now, || gameplay);
+                (if out.held_buttons != 0 { out.held_buttons } else { out.pulse_buttons }, out.clear_pulse)
+            })
+            .collect()
+    }
+
+    const FINGER: Option<(u8, u16, u16)> = Some((2, 1000, 500));
+    const START: Step = (0, Some((2, 300, 500)));
+    const SWIPED: Step = (60, FINGER);
+    const A: u32 = super::super::A;
+
+    #[test]
+    fn a_swipe_presses_what_is_chosen_during_gameplay_only() {
+        let _swipes = swipes();
+        let _alone = alone();
+        let swipe = |gameplay| {
+            let seen = play(&mut TouchpadTracker::new(), Instant::now(), &[START, SWIPED, (90, None)], gameplay);
+            (seen[0].0, seen[1].0, seen[2].0)
+        };
+        assert_eq!(swipe(true), (0, RIGHT, 0));
+        for (i, (buttons, l2, r2)) in BUTTONS.into_iter().enumerate() {
+            options::set(ControllerOption::SwipeRight, Some(i as f32 + 1.0));
+            let mut pad = PadState::default();
+            press(&mut pad, swipe(true).1);
+            let pull = |on| if on { 1.0 } else { 0.0 };
+            assert_eq!(pad, PadState { buttons, left_trigger: pull(l2), right_trigger: pull(r2), ..Default::default() });
+            assert_eq!(swipe(false), (0, RIGHT, 0), "a menu keeps its D-pad");
+        }
+        options::set(ControllerOption::SwipeRight, Some(0.0));
+        assert_eq!(swipe(true), (0, 0, 0));
+        // What is no choice changes nothing.
+        for bad in [-1.0, 17.0, 1e9, f32::NAN, f32::INFINITY] {
+            options::set(ControllerOption::SwipeRight, Some(bad));
+            options::set(ControllerOption::SwipeHoldRight, Some(bad));
+            assert_eq!(swipe(true), (0, RIGHT, 0), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_finger_that_stays_holds_the_other_button() {
+        let _swipes = swipes();
+        let _alone = alone();
+        options::set(ControllerOption::SwipeHoldRight, Some(1.0));
+        let t = Instant::now();
+        // Let go before it holds: the swipe alone, once, at the lift.
+        let seen = play(&mut TouchpadTracker::new(), t, &[START, SWIPED, (200, FINGER), (250, None), (260, None)], true);
+        assert_eq!(seen, [(0, false), (0, false), (0, false), (RIGHT, false), (0, false)]);
+        // Stays: the other one alone, until the lift lets go of it.
+        let steps = [START, SWIPED, (350, FINGER), (360, FINGER), (5000, FINGER), (5010, None), (5020, None)];
+        let seen = play(&mut TouchpadTracker::new(), t, &steps, true);
+        assert_eq!(seen, [(0, false), (0, false), (0, false), (A, false), (A, false), (0, true), (0, false)]);
+        // In a menu there is no hold.
+        let seen = play(&mut TouchpadTracker::new(), t, &steps[..4], false);
+        assert_eq!(seen, [(0, false), (RIGHT, false), (0, false), (0, false)]);
+    }
+
+    #[test]
+    fn a_held_swipe_is_let_go_by_whatever_ends_it() {
+        let _swipes = swipes();
+        let _alone = alone();
+        options::set(ControllerOption::SwipeHoldRight, Some(1.0));
+        let t = Instant::now();
+        let one = parse_report(Sony::DualSense, &ds_usb_report(FINGER, None), false);
+        let two = parse_report(Sony::DualSense, &ds_usb_report(FINGER, Some((3, 400, 400))), false);
+        let held = || {
+            let mut tracker = TouchpadTracker::new();
+            assert_eq!(play(&mut tracker, t, &[START, SWIPED, (400, FINGER)], true)[2].0, A);
+            tracker
+        };
+        let later = t + Duration::from_millis(410);
+        let ended = |mut tracker: TouchpadTracker, packets: &TouchPackets, clicked, map, f10| {
+            let out = tracker.update(TouchpadMode::Full, packets, clicked, map, f10, later);
+            assert!(out.clear_pulse && out.held_buttons == 0 && out.pulse_buttons == 0);
+            // The finger that is still there starts nothing.
+            let out = tracker.update(TouchpadMode::Full, packets, false, map, false, later + Duration::from_secs(1));
+            assert_eq!((out.held_buttons, out.pulse_buttons), (0, 0));
+        };
+        ended(held(), &one, true, false, false);
+        ended(held(), &one, false, true, false);
+        ended(held(), &one, false, false, true);
+        ended(held(), &two, false, false, false);
+        // A pad that went silent or away starts anew.
+        let mut tracker = held();
+        tracker.reset();
+        assert_eq!(tracker.update(TouchpadMode::Full, &one, false, false, false, later), TouchOutput::default());
+    }
+
     #[test]
     fn map_mode_pans_with_one_finger_and_pinch_zooms_with_two_fingers() {
+        let _swipes = swipes();
         let mut tracker = TouchpadTracker::new();
         let t0 = Instant::now();
 
@@ -859,7 +1162,30 @@ mod tests {
     }
 
     #[test]
+    fn sensitivity_scales_the_map_and_shortens_swipes() {
+        let _swipes = swipes();
+        let t0 = Instant::now();
+        let at = |points: [Option<(u8, u16, u16)>; 2]| parse_report(Sony::DualSense, &ds_usb_report(points[0], points[1]), false);
+        let run = |speed, map, from, to| {
+            let mut tracker = TouchpadTracker { speed: Some(speed), last_map_open: map, ..Default::default() };
+            tracker.update(TouchpadMode::Full, &at(from), false, map, false, t0);
+            tracker.update(TouchpadMode::Full, &at(to), false, map, false, t0 + Duration::from_millis(50))
+        };
+        let drag = |speed| run(speed, true, [Some((1, 500, 500)), None], [Some((1, 884, 500)), None]).map_pan[0];
+        assert!((drag(3.0) / drag(1.0) - 3.0).abs() < 0.01 && (drag(0.3) / drag(1.0) - 0.3).abs() < 0.01);
+        let spread = |speed| {
+            run(speed, true, [Some((1, 800, 540)), Some((2, 1120, 540))], [Some((1, 600, 540)), Some((2, 1320, 540))]).map_zoom
+        };
+        assert!(spread(2.4) > 2 * spread(1.0) && spread(0.45) * 2 < spread(1.0) && spread(0.45) > 0);
+        // A fifth of the pad is a swipe only when more sensitive; a tenth never is.
+        let swipe = |speed, to| run(speed, false, [Some((1, 500, 500)), None], [Some((1, to, 500)), None]).pulse_buttons;
+        assert_eq!((swipe(1.0, 884), swipe(3.0, 884), swipe(3.0, 692)), (0, RIGHT, 0));
+        assert_eq!((swipe(1.0, 1150), swipe(0.3, 1150)), (RIGHT, 0));
+    }
+
+    #[test]
     fn split_click_latches_right_half_as_menu_and_left_half_as_view() {
+        let _swipes = swipes();
         let mut tracker = TouchpadTracker::new();
         let t0 = Instant::now();
 
@@ -881,7 +1207,28 @@ mod tests {
     }
 
     #[test]
+    fn swipes_alone_leave_the_map_be() {
+        let _swipes = swipes();
+        let touch = |x: u16| parse_report(Sony::DualSense, &ds_usb_report(Some((1, x, 500)), None), false);
+        let lifted = parse_report(Sony::DualSense, &ds_usb_report(None, None), false);
+        let t0 = Instant::now();
+        for (map, mode, pans, pulse) in [
+            (true, TouchpadMode::SwipesOnly, false, 0),
+            (true, TouchpadMode::Full, true, 0),
+            (false, TouchpadMode::SwipesOnly, false, RIGHT),
+            (false, TouchpadMode::MapOnly, false, 0),
+        ] {
+            let mut tracker = TouchpadTracker::new();
+            tracker.update(mode, &lifted, false, map, false, t0);
+            tracker.update(mode, &touch(400), false, map, false, t0);
+            let out = tracker.update(mode, &touch(1400), false, map, false, t0 + Duration::from_millis(80));
+            assert_eq!((out.map_pan != [0.0; 2], out.pulse_buttons), (pans, pulse), "{mode:?}, map {map}");
+        }
+    }
+
+    #[test]
     fn multitouch_lift_and_settings_menu_suppress_spurious_swipes() {
+        let _swipes = swipes();
         let mut tracker = TouchpadTracker::new();
         let t0 = Instant::now();
 

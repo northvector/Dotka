@@ -1,6 +1,8 @@
 //! Manage the core's two native search locations and VISE's independent loader.
 //! Only rename files discovered in a fresh scan. Never load a mod into the launcher.
 
+pub(crate) mod profiles;
+
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -14,6 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
+pub mod updates;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModList {
@@ -22,6 +26,7 @@ pub struct ModList {
     pub vise: Option<Vise>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
+    pub updates: HashMap<PathBuf, Option<updates::Source>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +71,6 @@ pub struct ViseItem {
     pub enabled: bool,
     pub size: u64,
     pub conflict: bool,
-    #[serde(skip)]
     path: PathBuf,
 }
 
@@ -678,6 +682,7 @@ pub fn list(config: &Config) -> ModList {
         mods,
         vise,
         warnings,
+        updates: HashMap::new(),
         no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
     }
 }
@@ -891,6 +896,119 @@ mod tests {
             );
             fs::write(self.root.join(PROXY), proxy).unwrap();
         }
+    }
+
+    #[test]
+    fn profiles_restore_native_vise_and_script_choices_after_restart() -> Result<()> {
+        use profiles::{Action, edit};
+        let f = Fixture::new();
+        f.install_vise();
+        let base = f._temp.path();
+        for folder in ["mods", "plugins", "scripts"] {
+            fs::create_dir(f.root.join(folder))?;
+        }
+        let default_file = f.root.join("mods/test.dll");
+        let extra_file = f.config.paths.mods_dir.join("test.dll");
+        fs::write(&default_file, b"default")?;
+        fs::write(&extra_file, b"extra")?;
+        fs::write(f.root.join("plugins/game.asi"), b"plugin")?;
+        fs::write(f.root.join("scripts/game.luau.off"), b"script")?;
+        fs::write(f.root.join("scripts/active.luau"), b"original")?;
+        let config = edit(base, f.config, Action::Create("Patrol".into()))?;
+        let fresh = list(&config);
+        assert!(config.launch.disable_native_mods);
+        assert_eq!(fresh.mods.len(), 2);
+        assert!(fresh.mods.iter().all(|m| !m.enabled));
+        let vise = fresh.vise.unwrap();
+        assert!(!vise.enabled);
+        assert!(vise.plugins.iter().chain(&vise.scripts).all(|m| !m.enabled));
+        assert!(f.root.join("scripts/game.luau.off").exists());
+        set_enabled(&config, &extra_file.with_extension("dll.disabled"), true)?;
+        set_vise_item_enabled(&config, "script", "game.luau", true)?;
+        fs::write(f.root.join("mods/new.asi"), b"new")?;
+        let config = edit(base, config, Action::Select("Default".into()))?;
+        assert!(!config.launch.disable_native_mods);
+        assert!(default_file.exists() && extra_file.exists());
+        assert!(f.root.join("mods/new.asi.disabled").exists());
+        assert!(f.root.join(PROXY).exists());
+        assert!(f.root.join("plugins/game.asi").exists());
+        assert!(f.root.join("scripts/.disabled/game.luau").exists());
+        assert!(f.root.join("scripts/active.luau").exists());
+        let restored: Config =
+            serde_json::from_slice(&fs::read(base.join("launcher-config.json"))?)?;
+        let config = edit(base, restored, Action::Select("Patrol".into()))?;
+        assert!(config.launch.disable_native_mods);
+        assert!(!default_file.exists() && extra_file.exists());
+        assert!(f.root.join("mods/new.asi").exists());
+        assert!(f.root.join(PROXY_OFF).exists());
+        assert!(f.root.join("plugins/.disabled/game.asi").exists());
+        assert!(f.root.join("scripts/game.luau").exists());
+        assert!(f.root.join("scripts/.disabled/active.luau").exists());
+        let config = edit(base, config, Action::Create("Empty".into()))?;
+        assert!(!extra_file.exists() && !f.root.join("scripts/game.luau").exists());
+        let config = edit(base, config, Action::Select("Patrol".into()))?;
+        assert!(extra_file.exists() && f.root.join("scripts/game.luau").exists());
+        let config = edit(base, config, Action::Delete)?;
+        let config = edit(base, config, Action::Select("Empty".into()))?;
+        edit(base, config, Action::Delete)?;
+        assert_eq!(profiles::summary(base)?.active, "Default");
+        assert!(default_file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn old_launcher_rewrites_preserve_custom_and_default_selections() -> Result<()> {
+        use profiles::{Action, edit, summary};
+        let f = Fixture::new();
+        let base = f._temp.path();
+        let path = f.config.paths.mods_dir.join("one.dll");
+        fs::write(&path, b"live")?;
+        let mut config = edit(base, f.config, Action::Create("Custom".into()))?;
+        for (active, next) in [("Custom", "Default"), ("Default", "Custom")] {
+            let sidecar = base.join("mod-profiles.json");
+            let before = fs::read(&sidecar)?;
+            // Simulate the old read/save cycle with the unchanged Config schema.
+            let bytes = fs::read(base.join("launcher-config.json"))?;
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&bytes)?
+                    .get("modProfiles")
+                    .is_none()
+            );
+            assert_eq!(config.launch.disable_native_mods, active == "Custom");
+            config = serde_json::from_slice(&bytes)?;
+            config.language = "de".into();
+            config.save(base)?;
+            assert_eq!(before, fs::read(sidecar)?);
+            assert_eq!(summary(base)?.active, active);
+            config = edit(base, config, Action::Select(next.into()))?;
+            assert_eq!(path.exists(), next == "Default");
+            assert_eq!(config.launch.disable_native_mods, next == "Custom");
+        }
+        let config = edit(base, config, Action::Delete)?;
+        assert!(path.exists());
+        assert!(edit(base, config, Action::Select("Custom".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_conflicts_and_invalid_names_preserve_the_active_files() -> Result<()> {
+        use profiles::{Action, edit};
+        let f = Fixture::new();
+        let base = f._temp.path();
+        let path = f.config.paths.mods_dir.join("a.dll");
+        fs::write(&path, b"live")?;
+        let config = edit(base, f.config, Action::Create("Free".into()))?;
+        set_enabled(&config, &path.with_extension("dll.disabled"), true)?;
+        for name in ["default", " FREE ", " ", "bad\nname"] {
+            assert!(edit(base, config.clone(), Action::Create(name.into())).is_err());
+        }
+        let config = edit(base, config, Action::Rename("Patrol".into()))?;
+        let before = fs::read(base.join("launcher-config.json"))?;
+        fs::write(path.with_extension("dll.disabled"), b"parked")?;
+        assert!(edit(base, config, Action::Select("Default".into())).is_err());
+        assert_eq!(fs::read(path)?, b"live");
+        assert_eq!(fs::read(base.join("launcher-config.json"))?, before);
+        Ok(())
     }
 
     #[test]

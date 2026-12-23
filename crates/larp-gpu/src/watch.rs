@@ -4146,6 +4146,30 @@ mod watch_tests {
             Some(ep)
         );
 
+        let fresh_pages = || {
+            let (ask, writes) = writes_guarded_marked(start, end, None).expect("view");
+            writes
+                .into_iter()
+                .filter_map(|(page, mark)| (mark == ask).then_some(page))
+                .collect::<Vec<_>>()
+        };
+        let check_and_rearm = |expected: &[usize]| {
+            assert_eq!(fresh_pages(), expected);
+            let mut resting = Vec::new();
+            for (&block, until) in guards_mut().hot.range_mut(start / BLOCK..end / BLOCK) {
+                let page = block * BLOCK / PAGE;
+                assert!(expected.contains(&page));
+                assert!(!PUBLISHED.all(block, block + 1));
+                assert!(writable(block * BLOCK));
+                resting.push(page);
+                *until = std::time::Instant::now();
+            }
+            if !resting.is_empty() {
+                assert_eq!(fresh_pages(), resting);
+            }
+            assert!(PUBLISHED.all(start / BLOCK, end / BLOCK));
+        };
+
         // Hammer concurrent VEH faults across 8 threads hitting the EXACT SAME 64 KiB block (block 0)
         // plus block 2 across multiple rounds. Every fault must succeed cleanly under BLOCK_LOCKS!
         for round in 0..8usize {
@@ -4171,10 +4195,7 @@ mod watch_tests {
             }
 
             assert!(clean_guarded_or_journal(start, end, ask1, Some(ep)).is_none());
-            let (ask_round, w_round) = writes_guarded_marked(start, end, None).expect("view");
-            let pages: Vec<usize> = w_round.into_iter().filter(|&(_, a)| a == ask_round).map(|(p, _)| p).collect();
-            assert_eq!(pages, vec![start / PAGE, start / PAGE + 2]);
-            assert!(PUBLISHED.all(start / BLOCK, end / BLOCK));
+            check_and_rearm(&[start / PAGE, start / PAGE + 2]);
         }
 
         // Also test simultaneous direct `try_open_guarded` calls on the same block.
@@ -4183,7 +4204,7 @@ mod watch_tests {
             // Trigger block 1 back to PAGE_READWRITE, then ensure clean & re-protected first:
             std::ptr::write_volatile(fault_addr as *mut u8, 1);
         }
-        let _ = writes_guarded_marked(start, end, None).expect("view");
+        check_and_rearm(&[start / PAGE + 1]);
         let barrier = Arc::new(Barrier::new(6));
         let mut handles = Vec::with_capacity(6);
         for _ in 0..6 {

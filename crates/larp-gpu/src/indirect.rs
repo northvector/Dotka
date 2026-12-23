@@ -891,7 +891,7 @@ pub(crate) enum Bound {
     Writer = 1,
     /// The writer adds once per 16x16 tile (32,640 at padded 3840x2176).
     /// The separate packed lighting list also needs its X coordinate
-    /// widened past 4096 render pixels (larp-ultrawide's tiles module).
+    /// widened past 4096 render pixels (larp-shader's wide_tiles module).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks

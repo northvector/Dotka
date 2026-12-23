@@ -25,6 +25,7 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    in_profiles: bool,
 }
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -41,6 +42,7 @@ pub fn definitions() -> Vec<Definition> {
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
+            in_profiles: def.in_profiles(),
         })
         .collect()
 }
@@ -311,7 +313,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Controller, "controller"), (Page::Untested, "untested")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -351,12 +353,17 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+/// Whether profiles carry the setting of this key: see `Setting::in_profiles`.
+pub(crate) fn in_profiles(key: &str) -> bool {
+    SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
+}
+
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     let mut changes: Values = launcher_settings()
-        .filter(|def| !def.at_launch())
+        .filter(|def| !def.at_launch() && def.in_profiles())
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
-    changes.extend(values.clone());
+    changes.extend(values.iter().filter(|(key, _)| in_profiles(key)).map(|(key, value)| (key.clone(), value.clone())));
     rewrite(text, &changes)
 }
 
@@ -414,6 +421,16 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_told_which_settings_profiles_carry() {
+        let told = serde_json::to_value(definitions()).unwrap();
+        let of = |key: &str| told.as_array().unwrap().iter().find(|def| def["key"] == key).unwrap()["inProfiles"].clone();
+        assert_eq!((of("frame_rate"), of("controller_speaker"), of("controller_remap_cross")), (true.into(), false.into(), false.into()));
+        for def in told.as_array().unwrap() {
+            assert_eq!(def["inProfiles"], in_profiles(def["key"].as_str().unwrap()), "{}", def["key"]);
+        }
+    }
 
     #[test]
     fn reads_and_rewrites_bom_prefixed_first_ini_key() {
@@ -610,6 +627,24 @@ mod tests {
         for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
+    }
+
+    #[test]
+    fn controller_buttons_are_saved_in_their_own_section() {
+        let key = "controller_remap_cross";
+        let edge = "controller_edge_left_paddle";
+        for name in [key, edge] {
+            let def = definitions().into_iter().find(|d| d.key == name).unwrap();
+            assert!(!def.advanced && !def.launch_only, "{name}");
+        }
+        let changes = Values::from([(key.into(), "triangle / Y".into()), (edge.into(), "cross".into())]);
+        let text = rewrite("[picture]\nframe_rate = 120\n", &changes).unwrap();
+        let (picture, controller) = text.split_once("[controller]").unwrap();
+        assert!(picture.starts_with("[picture]\nframe_rate = 120\n") && !picture.contains("controller_"), "{text}");
+        assert!(controller.contains("controller_remap_cross = triangle / Y") && controller.contains("controller_edge_left_paddle = cross"));
+        assert_eq!(parse(&text)[key], "triangle / Y");
+        let reset = rewrite(&text, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!parse(&reset).contains_key(key) && parse(&reset)[edge] == "cross");
     }
 
     #[test]

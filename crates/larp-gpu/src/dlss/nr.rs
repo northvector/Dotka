@@ -1294,6 +1294,10 @@ const MEMORY: u32 = 1;
 const DIRECT: u32 = 2;
 static PAUSE: AtomicU32 = AtomicU32::new(0);
 const STABLE_FRAMES: u32 = 300;
+/// A pause this soon after a resume counts as a relapse. Sustained pressure
+/// takes cardmem 307 frames to call (its SUSTAINED_FRAMES + RAISE_FRAMES - 1),
+/// so STABLE_FRAMES would miss it. The same window as its EMERGENCY_BOUNCE_FRAMES.
+const RELAPSE_FRAMES: u64 = 600;
 const MAX_BACKOFF: u32 = STABLE_FRAMES * 32;
 static RECOVERY_FRAMES: AtomicU32 = AtomicU32::new(STABLE_FRAMES);
 
@@ -1414,7 +1418,7 @@ impl Presenter {
         self.recovery.get_or_insert_with(|| {
             let required = match self.last_retry {
                 Some((retry, previous))
-                    if frame.saturating_sub(retry) < u64::from(STABLE_FRAMES) =>
+                    if frame.saturating_sub(retry) < RELAPSE_FRAMES =>
                 {
                     (previous * 2).min(MAX_BACKOFF)
                 }
@@ -2754,7 +2758,11 @@ mod tests {
             p.recovery = None;
             p.last_retry = Some((99, required));
         }
-        assert_eq!(p.start_recovery(399).required, STABLE_FRAMES);
+        // Sustained pressure takes cardmem 307 frames to call (former GitHub issue skuza-oss/vodka#4053).
+        p.last_retry = Some((99, STABLE_FRAMES));
+        assert_eq!(p.start_recovery(99 + 307).required, 2 * STABLE_FRAMES);
+        p.recovery = None;
+        assert_eq!(p.start_recovery(99 + RELAPSE_FRAMES).required, STABLE_FRAMES);
     }
 
     #[test]

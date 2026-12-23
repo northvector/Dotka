@@ -121,6 +121,17 @@ mod tests {
     const BUFFER_TOO_SMALL: Error = Error(-2);
     const INVALID_PACKET: Error = Error(-4);
 
+    // Native Windows builds can hide SDK header casing regressions, and
+    // clang-cl skips the MSVC-only fallback entirely.
+    #[test]
+    fn vendored_avx2_fallback_uses_lowercase_intsafe() {
+        let source = include_str!("../../../third-party/opus-1.5.2/silk/x86/NSQ_del_dec_avx2.c");
+        let include = source.lines().map(str::trim).find(|line| {
+            line.starts_with("#include") && line.to_ascii_lowercase().contains("<intsafe.h>")
+        });
+        assert_eq!(include, Some("#include <intsafe.h>"));
+    }
+
     #[test]
     fn decoders_are_made_for_opus_rates_and_one_or_two_channels() {
         for rate in [8_000, 12_000, 16_000, 24_000, 48_000] {

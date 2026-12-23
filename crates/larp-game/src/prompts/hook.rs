@@ -16,7 +16,7 @@
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
@@ -139,6 +139,67 @@ fn log_choice(style: Option<Style>) {
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
+    }
+}
+
+/// When the device in use last changed ([`note_switch`]), in nanoseconds
+/// from [`EPOCH`]; and whether the icons have been seen to follow it since,
+/// through a load of the icon movie or the live icons on screen.
+static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+static SWITCHED_NS: AtomicU64 = AtomicU64::new(0);
+static LOAD_PENDING: AtomicBool = AtomicBool::new(false);
+static LIVE_PENDING: AtomicBool = AtomicBool::new(false);
+/// How many times live icons asked for the look since the switch.
+static LIVE_PROBES: AtomicU64 = AtomicU64::new(0);
+
+/// The device in use changed: the next icon movie load and the next live
+/// icon that shows the new look are logged with how long after it they came.
+pub fn note_switch() {
+    let epoch = *EPOCH.get_or_init(std::time::Instant::now);
+    SWITCHED_NS.store(u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    LIVE_PROBES.store(0, Ordering::Relaxed);
+    LOAD_PENDING.store(true, Ordering::Release);
+    LIVE_PENDING.store(true, Ordering::Release);
+}
+
+/// Milliseconds since the last switch.
+fn since_switch_ms() -> f64 {
+    let Some(epoch) = EPOCH.get() else {
+        return 0.0;
+    };
+    let now = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    now.saturating_sub(SWITCHED_NS.load(Ordering::Relaxed)) as f64 / 1e6
+}
+
+fn look_name(style: Option<Style>) -> &'static str {
+    match style {
+        None => "Xbox pictures",
+        Some(Style::KeyCaps) => "key caps",
+        Some(Style::PlayStation) => "PlayStation symbols",
+    }
+}
+
+/// A load of the icon movie in `style`: the first after a switch is logged.
+fn note_load_after_switch(style: Option<Style>) {
+    if LOAD_PENDING.swap(false, Ordering::AcqRel) {
+        tracing::info!(
+            look = look_name(style),
+            after_ms = since_switch_ms().round(),
+            live_probes = LIVE_PROBES.load(Ordering::Relaxed),
+            "prompts: icons changed after the switch: the title loaded the icon movie again"
+        );
+    }
+}
+
+/// A live icon asked which look to show: the first after a switch is logged.
+fn note_live_probe(style: Option<Style>) {
+    LIVE_PROBES.fetch_add(1, Ordering::Relaxed);
+    if LIVE_PENDING.load(Ordering::Relaxed) && LIVE_PENDING.swap(false, Ordering::AcqRel) {
+        tracing::info!(
+            look = look_name(style),
+            after_ms = since_switch_ms().round(),
+            "prompts: icons changed after the switch: live icons on screen show the new look"
+        );
     }
 }
 
@@ -525,6 +586,7 @@ fn combined(
     note_exported(&exported);
     tracing::info!(
         bytes = movie.len(),
+        live_icons = super::live_symbol_count(),
         "prompts: the icon movie carries every look, for the prompts to follow the last device used"
     );
     movie
@@ -630,6 +692,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     log_choice(style);
+    note_load_after_switch(style);
 }
 
 /// The title's movie address function, with the icon movie's address
@@ -702,10 +765,14 @@ fn live_names() -> &'static [Box<[u8]>] {
 /// look picked now.
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
-        return Some(LOOK_MARKERS[look_index(pick())]);
+        let picked = pick();
+        note_live_probe(picked);
+        return Some(LOOK_MARKERS[look_index(picked)]);
     }
     if let Some(number) = super::cap_number(name) {
-        let marker = match pick() {
+        let picked = pick();
+        note_live_probe(picked);
+        let marker = match picked {
             Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
             controller => look_index(controller),
         };

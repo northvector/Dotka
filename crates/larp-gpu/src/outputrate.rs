@@ -3,6 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_PATH_INFO, DisplayConfigGetDeviceInfo,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refresh {
     pub num: u32,
@@ -65,10 +69,61 @@ fn same_device(a: &[u16; 32], b: &[u16; 32]) -> bool {
 }
 
 fn display_config_refresh(device: &[u16; 32]) -> Option<Refresh> {
+    active_paths()?.iter().find_map(|path| {
+        if !same_device(&source_name(path)?, device) {
+            return None;
+        }
+        let rate = path.targetInfo.refreshRate;
+        rational(rate.Numerator, rate.Denominator)
+    })
+}
+
+/// The GDI name of each active display with its monitor's device path;
+/// empty where Windows does not tell them.
+pub(crate) fn monitor_paths() -> Vec<([u16; 32], [u16; 128])> {
+    let paths = active_paths().unwrap_or_default();
+    paths.iter().filter_map(|path| Some((source_name(path)?, target_path(path)?))).collect()
+}
+
+fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<[u16; 32]> {
     use windows::Win32::Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    };
+    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header holds the size of the whole request.
+    let known = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) } == 0;
+    known.then_some(name.viewGdiDeviceName)
+}
+
+fn target_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<[u16; 128]> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    };
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header holds the size of the whole request.
+    let known = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) } == 0;
+    known.then_some(name.monitorDevicePath)
+}
+
+fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_MODE_INFO, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
         QueryDisplayConfig,
     };
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -100,24 +155,7 @@ fn display_config_refresh(device: &[u16; 32]) -> Option<Refresh> {
                 return None;
             }
             paths.truncate(paths_len as usize);
-            return paths.iter().find_map(|path| {
-                let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                        adapterId: path.sourceInfo.adapterId,
-                        id: path.sourceInfo.id,
-                    },
-                    ..Default::default()
-                };
-                if DisplayConfigGetDeviceInfo((&raw mut name).cast()) != 0
-                    || !same_device(&name.viewGdiDeviceName, device)
-                {
-                    return None;
-                }
-                let rate = path.targetInfo.refreshRate;
-                rational(rate.Numerator, rate.Denominator)
-            });
+            return Some(paths);
         }
         None
     }

@@ -8,6 +8,7 @@ import {
   type Bootstrap,
   type Config,
   type Definition,
+  type GameDisplay,
   type Hardware,
   type LiveTelemetry,
   type LogFilter,
@@ -36,6 +37,8 @@ class LauncherState {
   subTab = ''
   hardware: Hardware | undefined
   hardwarePending = true
+  /** Connected displays, once listed. */
+  displays: GameDisplay[] | undefined
   settingsLoaded = false
   vramObserved?: import('./budget').VramObserved
   values: Values = {}
@@ -105,6 +108,8 @@ class LauncherState {
   lastSaveFailure: { error: unknown } | undefined
   capturedButton: number | null = null
   capturingBind: { action: string; index: number | null } | null = null
+  /** The controller button row waiting for the button it is to press. */
+  capturingRemap: string | null = null
   lookKeysOpen = false
   telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
   shaderStats = new ShaderStats()

@@ -7,8 +7,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The title's shaders are zlib packed (tiles.rs).
-miniz_oxide = "0.8"
 
 [features]
 sitex = []

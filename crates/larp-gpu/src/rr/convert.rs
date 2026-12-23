@@ -1,5 +1,5 @@
 //! Compute pass that converts the title's G-buffer targets into the linear guides
-//! expected by DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising`):
+//! expected by DLSS Ray Reconstruction (`NVSDK_NGX_Feature_RayReconstruction`):
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
@@ -196,9 +196,6 @@ float distance_guide(Texture2D<float> rays, uint2 pixel) {
 }
 
 void scene(uint3 id) {
-    if ((flags & 1u) != 0u) {
-        hit_out[id.xy] = distance_guide(hit_in, id.xy);
-    }
     if ((flags & 2u) != 0u) {
         float bias;
         if ((flags & 4u) != 0u) {
@@ -222,7 +219,12 @@ void scene(uint3 id) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
+    if ((flags & 1u) != 0u) {
+        // Preserve the title's sparse ray repair and use a finite FP16 miss for sky.
+        hit_out[id.xy] = unwritten ? 65504.0 : min(distance_guide(hit_in, id.xy), 65504.0);
+    }
+    if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -725,7 +727,7 @@ pub(super) const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A texture of the guides' or for them, counted in the memory account until it is destroyed.
-pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
@@ -1325,9 +1327,10 @@ mod tests {
             t
         };
         let floats = |v: [f32; ROW]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-        // Half floats: 1.0 is 0x3c00, 7.0 is 0x4700.
-        let ones = || [0x00, 0x3c].repeat(4 * ROW);
-        let g_buffer: Vec<_> = (0..4).map(|_| texture(size, FORMAT, ones())).collect();
+        // Last pixel has no surface (sky). Its neighbour reuses the FP32 miss.
+        let mut pixels = [0x00, 0x3c].repeat(4 * ROW); // 1.0 in each half
+        pixels[(ROW - 1) * 8..].fill(0);
+        let g_buffer: Vec<_> = (0..4).map(|_| texture(size, FORMAT, pixels.clone())).collect();
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &g_buffer[i], view_format: 0 });
         // In front, behind, level, just behind, no surface, no roughness, and two that are no depth.
         let depths = [0.5, 0.1, 0.2, 0.1997, 0.5, 0.5, f32::NAN, f32::INFINITY];
@@ -1337,8 +1340,8 @@ mod tests {
         let title_depth = texture(size, super::super::water::DEPTH, floats(depths));
         let scene_depth = texture(size, super::super::water::DEPTH, floats([0.2; ROW]));
         // Negative miss, untraced hole, finite ray, NaN, empty region and a last ray.
-        let scene_hit = texture(size, DXGI_FORMAT_R32_FLOAT, floats([-1., 0., 7., f32::NAN, 0., 0., f32::INFINITY, 3.]));
-        let expected_hit = [65504., 65504., 7., 7., 0., 0., 3., 3.];
+        let scene_hit = texture(size, DXGI_FORMAT_R32_FLOAT, floats([-1., 0., 7., f32::NAN, 0., 0., f32::INFINITY, f32::MAX]));
+        let expected_hit = [65504., 65504., 7., 7., 0., 0., 65504., 65504.];
         let surface = create_texture(device, size, super::super::water::SURFACE).unwrap();
         let depth = create_texture(device, size, super::super::water::DEPTH).unwrap();
 

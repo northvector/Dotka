@@ -236,11 +236,53 @@ export function presetUndo(edit: GraphicsPreset): GraphicsPreset {
   }
 }
 
+// Keep the original custom mix across tier changes and launcher restarts.
+// The immediate Undo action still belongs to the most recent edit.
+const sessionMixes = new Map<string, string>()
+
+function mixKey(): string {
+  const { activeProfile, paths } = state.config
+  return 'vodka.custom-preset.v1:' + JSON.stringify([paths.dataDir, activeProfile])
+}
+
+function rememberCustom(undo: GraphicsPreset): void {
+  const key = mixKey()
+  const snapshot = JSON.stringify(undo)
+  try {
+    localStorage.setItem(key, snapshot)
+    sessionMixes.delete(key)
+  } catch {
+    // Storage may be disabled. Keep restoration available during this session.
+    sessionMixes.set(key, snapshot)
+  }
+}
+
+export function customPreset(): GraphicsPreset | undefined {
+  const key = mixKey()
+  try {
+    const saved = JSON.parse(sessionMixes.get(key) ?? localStorage.getItem(key) ?? 'null')
+    if (typeof saved?.launch?.useMfgUnlocker !== 'boolean' || !saved.settings) return
+    // Only restore keys still owned by a tier, excluding current Linux pins.
+    const settings: Values = {}
+    for (const name of Object.keys(graphicsPresets()[0].settings)) {
+      if (!Object.hasOwn(saved.settings, name) && ['upscaler', 'upscaler_mode', 'frame_generation'].includes(name)) continue
+      const value = saved.settings[name]
+      if (typeof value !== 'string' || !value || /[\r\n\0]/.test(value)) return
+      settings[name] = value
+    }
+    return { launch: { useMfgUnlocker: saved.launch.useMfgUnlocker }, settings }
+  } catch {
+    return undefined
+  }
+}
+
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
   const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
+  const leavingCustom = tier && !graphicsPresets().some(matchesPreset)
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
+  if (leavingCustom) rememberCustom(undo)
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }
   applyPreset(edit, label)
   views.refreshSettingsViewPreservingFocus()
@@ -272,6 +314,11 @@ export function applyConsoleProfile(id: string): void {
 }
 
 export function applyGraphicsPreset(id: string): void {
+  if (id === 'custom') {
+    const saved = customPreset()
+    if (saved && graphicsPresets().some(matchesPreset)) applyWithUndo(saved, t('Custom'))
+    return
+  }
   const preset = graphicsPresets().find(item => item.id === id)
   if (preset) applyWithUndo(preset, t(preset.label), id)
 }

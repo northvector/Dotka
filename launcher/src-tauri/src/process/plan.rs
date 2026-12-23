@@ -61,6 +61,7 @@ pub(super) fn configure_for_vendor(
         config.launch.use_mfg_unlocker = false;
         config.launch.dlss_int8 = "off".into();
         config.launch.dlss_preset = DEFAULT.into();
+        config.launch.rr_preset = "auto".into();
     }
     Ok(nvidia)
 }
@@ -84,7 +85,7 @@ fn planned_with_writes(
     write: bool,
 ) -> Result<Command> {
     let warp = ctx.warp();
-    let display = crate::platform::primary_display();
+    let display = crate::displays::output(config);
     let create = |write| -> Result<Command> {
         let mut child = build(ctx, config, root, kind, warp.as_deref(), write, display)?;
         append_action_args(&mut child, config, kind, translate);

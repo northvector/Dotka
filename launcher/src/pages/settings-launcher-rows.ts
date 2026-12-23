@@ -1,8 +1,10 @@
 import { createDesktopShortcut, removeDesktopShortcut, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
+import { invoke } from '@tauri-apps/api/core'
+import { confirmAction } from '../confirm'
 import { flashSaved, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
-import { el, tx } from '../render'
+import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { renderSwitch } from '../ui'
 import { views } from '../views'
@@ -23,6 +25,14 @@ export function renderLauncherRows(): string {
         ${renderSwitch('launcher', 'rememberWindowState', 'Remember window size and maximized state', checked, savingWindowState !== undefined)}
       </div>
     </div>
+    <div class="setting-row" data-row-key="playtime">
+      <div class="setting-info">
+        <span class="setting-label">${tx('Total playtime')}</span>
+      </div>
+      <div class="setting-control-cell">
+        <button type="button" class="btn sm" id="reset-playtime" data-action="reset-playtime">${tx('Reset')}</button>
+      </div>
+    </div>
     ${state.boot?.platform?.shortcut === false ? '' : `<div class="setting-row" data-row-key="desktopShortcut">
       <div class="setting-info">
         <span class="setting-label" id="shortcut-label">${tx('Desktop shortcut')}</span>
@@ -33,6 +43,19 @@ export function renderLauncherRows(): string {
         <button type="button" class="btn sm ghost" id="shortcut-remove" data-shortcut="remove"${disabled}>${tx('Remove shortcut')}</button>
       </div>
     </div>`}`
+}
+
+export async function resetPlaytime(): Promise<void> {
+  if (isBusyProcess() || state.updateInstalling) return
+  const confirmed = await confirmAction(t('Reset total playtime?'),
+    `<p>${tx('This clears the local counter for all profiles. Saves are unaffected.')}</p>`, t('Reset'))
+  if (!confirmed || isBusyProcess() || state.updateInstalling) return
+  try {
+    await invoke<void>('reset_playtime')
+    flashSaved(t('Saved'))
+  } catch {
+    setNotice(t('Could not reset playtime.'), true)
+  }
 }
 
 export async function setWindowPreference(input: HTMLInputElement, value = input.checked): Promise<void> {

@@ -77,9 +77,17 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   if (gpuCode) {
     // Only the canonical Play diagnosis carries a separate removal reason.
     // Neither a hang nor a reset establishes memory pressure.
-    const reason = kind === 'play'
-      ? /^GPU failure \(0x887A0005\)\. (DXGI_ERROR_DEVICE_HUNG \(0x887A0006\)|DXGI_ERROR_DEVICE_RESET \(0x887A0007\))\.$/.exec(raw)?.[1]
-      : undefined
+    const match = kind === 'play'
+      ? /^GPU failure \(0x887A0005\)\. (([A-Z_]+) \(0x887A([0-9A-F]{4})\))\.$/.exec(raw)
+      : null
+    const names: Record<string, string> = {
+      '0001': 'DXGI_ERROR_INVALID_CALL',
+      '0006': 'DXGI_ERROR_DEVICE_HUNG',
+      '0007': 'DXGI_ERROR_DEVICE_RESET',
+      '0020': 'DXGI_ERROR_DRIVER_INTERNAL_ERROR',
+      '002B': 'DXGI_ERROR_ACCESS_DENIED',
+    }
+    const reason = match && match[3] !== '0005' && match[2] === (names[match[3]] ?? 'HRESULT') ? match[1] : undefined
     const details = kind === 'play' && !state.config.launch.gpuCrashDiagnostics
       ? launchFields.find(field => field.key === 'gpuCrashDiagnostics') : undefined
     let text = t('GPU failure (0x{0})', gpuCode.toUpperCase())

@@ -4,9 +4,13 @@ use super::*;
 use catalog::Kind;
 use change::{Steps, default_value, effective, waits_for_start};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting, Tag}};
+use larp_overlay::{KeyHint, settings::{Control, Info, PadLook, Row, Setting, Tag}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
+    let playstation = crate::modules::gameinput::playstation_connected();
+    dirty |= std::mem::replace(&mut s.menu.playstation, playstation) != playstation;
+    let look = crate::modules::gameinput::pad_look_playstation();
+    dirty |= std::mem::replace(&mut s.menu.pad_look_ps, look) != look;
     let generation = overlay::advisor::generation();
     if s.menu.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500)) {
         let stats = overlay::settings_stats();
@@ -30,7 +34,7 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
 
 fn visible(s: &State, item: Item) -> bool {
     let Item::Option(key) = item else { return true };
-    option(s, key).is_some() && catalog::relevant(key, &|k| {
+    option(s, key).is_some() && catalog::usable(key) && catalog::relevant(key, &|k| {
         option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default()
     })
 }
@@ -39,6 +43,10 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     let page = s.menu.page;
     let mut rows = Vec::new();
     let mut items = Vec::new();
+    if Tab::ALL[page] == Tab::DualSense && !s.menu.playstation {
+        rows.push(Row::Heading { title: catalog::FOR_PLAYSTATION.into(), note: None, major: false });
+        items.push(None);
+    }
     for group in catalog::groups(Tab::ALL[page]) {
         let mut entries = group.items.iter().copied().filter(|&item| visible(s, item)).peekable();
         if entries.peek().is_none() && !group.major {
@@ -65,7 +73,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     s.menu.items = items;
     let mut view = SettingsView {
         version: overlay::version().into(),
-        tabs: Tab::ALL.map(|t| t.name().into()).into(),
+        tabs: Tab::ALL.map(|t| t.name().to_owned()).into(),
         tab: page,
         limiter: overlay::advisor::latest().and_then(|d| d.limiter()),
         fps: s.menu.stats.0,
@@ -74,7 +82,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         scroll: s.menu.positions[page].scroll,
         info: item.map(|i| info(s, i)).unwrap_or_default(),
         status: s.menu.status.clone().or_else(|| item.and_then(|i| status(s, i))),
-        hints: hints(s.menu.rebind.is_some()),
+        hints: hints(s.menu.rebind.is_some(), s.menu.pad_rebind.is_some()),
         hover: s.menu.hover,
         rows,
     };
@@ -86,12 +94,16 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     view
 }
 
-fn hints(listening: bool) -> Vec<KeyHint> {
+/// `pad` while an action row listens for a controller button.
+fn hints(listening: bool, pad: bool) -> Vec<KeyHint> {
     let hint = |keys: &[&str], action: &str| KeyHint {
         keys: keys.iter().map(|k| (*k).into()).collect(),
         action: action.into(),
     };
     let menu = crate::modules::gameinput::mnk::vk_name(crate::modules::gameinput::menu_key());
+    if pad {
+        return vec![hint(&["Esc"], "Cancel"), hint(&[&menu], "Hide")];
+    }
     if listening {
         return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&[&menu], "Hide")];
     }
@@ -102,7 +114,9 @@ fn hints(listening: bool) -> Vec<KeyHint> {
 }
 
 fn value(opt: &Opt, number: Option<f64>) -> String {
-    let Some(v) = number else { return "Game".into() };
+    let Some(v) = number else {
+        return if opt.def.page == larp_game::settings::Page::Controller { change::default_text(opt) } else { "Game".into() };
+    };
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
@@ -113,6 +127,15 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
         return format!("{:.0}%", v * 100.0);
     }
     opt.number(v).replace('x', "×")
+}
+
+/// A trigger's own strength that is not chosen: it goes with Trigger strength.
+const FOLLOWS: &str = "Match trigger strength";
+
+fn follows(s: &State, opt: &Opt) -> bool {
+    opt.env.is_none()
+        && s.menu.shown_index(Item::Option(opt.def.key)).or(opt.wanted).is_none()
+        && catalog::follows_trigger_strength(opt.def)
 }
 
 fn shown_value(s: &State, opt: &Opt, number: Option<f64>) -> String {
@@ -145,7 +168,7 @@ fn setting(s: &State, item: Item) -> Setting {
                     Kind::Stepper => Control::Stepper { value: shown_value(s, opt, current), index, count },
                 }
             };
-            let saved = pending.or(opt.wanted);
+            let saved = change::chosen(s, opt);
             let tag = if let Some(text) = framegen::report(s, key).tag {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
@@ -154,6 +177,9 @@ fn setting(s: &State, item: Item) -> Setting {
                 Some("Raw reflections".into())
             } else if waits_for_start(s, opt, saved) {
                 Some("Next start".into())
+            } else if follows(s, opt) {
+                // Its slider has only room for a number.
+                Some(FOLLOWS.into())
             } else {
                 None
             };
@@ -181,6 +207,19 @@ fn setting(s: &State, item: Item) -> Setting {
             let tag = controls::waits_for_start(id, pending).then(|| "Next start".into());
             Setting { label: controls::words(id).0.into(), control, tag, changed }
         }
+        Item::Pad(at) => {
+            let label = catalog::pad_words(at).label.into();
+            let layout = change::Layout::read(s);
+            let Some(a) = change::pad_action(at) else {
+                let text = if s.menu.armed { "Press again to reset" } else { "Reset" };
+                return Setting { label, control: Control::Button(text.into()), tag: None, changed: layout.any_moved() };
+            };
+            // The buttons that do the action, as a key row shows its keys.
+            let listening = s.menu.pad_rebind.as_ref().is_some_and(|p| p.at == at);
+            let look = if s.menu.pad_look_ps { PadLook::PlayStation } else { PadLook::Xbox };
+            let control = Control::Pad { buttons: layout.pressing(&a), look, listening };
+            Setting { label, control, tag: None, changed: layout.moved(&a) }
+        }
     }
 }
 
@@ -195,7 +234,7 @@ fn fixed_info(title: &str, about: &str, var: &str) -> Info {
 fn info(s: &State, item: Item) -> Info {
     let report = match item {
         Item::Option(key) => framegen::report(s, key),
-        Item::Control(_) => Default::default(),
+        Item::Control(_) | Item::Pad(_) => Default::default(),
     };
     let mut facts = Vec::new();
     let (title, about, applies, default, reset) = match item {
@@ -225,7 +264,7 @@ fn info(s: &State, item: Item) -> Info {
             } else {
                 value(opt, default_value(s, opt))
             };
-            let reset = s.menu.shown_index(item).or(opt.wanted).is_some();
+            let reset = change::chosen(s, opt).is_some();
             (words.label, words.about.to_owned(), report.applies.unwrap_or(applies), default, reset)
         }
         Item::Control(id) => {
@@ -240,6 +279,14 @@ fn info(s: &State, item: Item) -> Info {
             let reset = s.menu.shown_index(item).is_some() || !controls::is_default(id);
             (label, about.into(), applies, controls::default_text(id), reset)
         }
+        Item::Pad(at) => {
+            let words = catalog::pad_words(at);
+            let Some(a) = change::pad_action(at) else {
+                return Info { title: words.label.into(), about: words.about.into(), ..Info::default() };
+            };
+            let default = crate::modules::gameinput::remap::name(a.button).to_owned();
+            (words.label, words.about.to_owned(), "Now", default, change::Layout::read(s).moved(&a))
+        }
     };
     facts.insert(0, ("Applies".into(), applies.into()));
     facts.push(("Default".into(), default));
@@ -250,6 +297,11 @@ pub(super) fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
         Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
         Item::Control(_) => controls::active().err()?.to_owned(),
+        Item::Pad(_) if s.menu.pad_rebind.is_some() => "Press a controller button within 5 seconds. Esc cancels.".into(),
+        Item::Pad(_) if !crate::mouselook::pad_screens_supported() => {
+            "Button remapping is not active on this game version. Your choices are saved.".into()
+        }
+        Item::Pad(_) => return None,
         Item::Option(key) => {
             let opt = option(s, key)?;
             // Whatever the next start will do: this run needs one.

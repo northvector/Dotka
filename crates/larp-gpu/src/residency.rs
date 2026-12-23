@@ -64,10 +64,9 @@ fn priority_enabled() -> bool {
 
 fn priority(
     device: &ID3D12Device, allocation: &ID3D12Pageable, class: &'static str,
-    value: D3D12_RESIDENCY_PRIORITY, first: &std::sync::Once,
+    request: Option<D3D12_RESIDENCY_PRIORITY>, first: &std::sync::Once,
 ) {
-    let enabled = priority_enabled();
-    let result = if enabled {
+    let result = if let Some(value) = request {
         device.cast::<ID3D12Device1>().and_then(|d| {
             // SAFETY: one whole heap or committed texture, never a placed
             // resource. The object and matching priority outlive the call.
@@ -77,8 +76,12 @@ fn priority(
         Ok(())
     };
     first.call_once(|| {
-        let requested = if !enabled { "default" } else if value == D3D12_RESIDENCY_PRIORITY_HIGH { "high" } else { "normal" };
-        tracing::info!(class, requested, applied = enabled && result.is_ok(), "target residency priority");
+        let requested = match request {
+            None => "default",
+            Some(D3D12_RESIDENCY_PRIORITY_HIGH) => "high",
+            Some(_) => "normal",
+        };
+        tracing::info!(class, requested, applied = request.is_some() && result.is_ok(), "target residency priority");
     });
     if let Err(error) = result {
         static WARNED: std::sync::Once = std::sync::Once::new();
@@ -86,8 +89,17 @@ fn priority(
     }
 }
 
-fn heap_class(active: bool) -> D3D12_RESIDENCY_PRIORITY {
-    if active { D3D12_RESIDENCY_PRIORITY_HIGH } else { D3D12_RESIDENCY_PRIORITY_NORMAL }
+fn heap_class(active: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    priority_enabled().then_some(if active {
+        D3D12_RESIDENCY_PRIORITY_HIGH
+    } else {
+        D3D12_RESIDENCY_PRIORITY_NORMAL
+    })
+}
+
+fn committed_class() -> Option<D3D12_RESIDENCY_PRIORITY> {
+    (priority_enabled() && crate::vendor::policy().committed_target_priority)
+        .then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
 }
 
 pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bool) {
@@ -107,7 +119,7 @@ fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> 
 pub(crate) fn committed_target(device: &ID3D12Device, texture: &ID3D12Resource) {
     if prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool) {
         static FIRST: std::sync::Once = std::sync::Once::new();
-        priority(device, texture, "Textures/writable", D3D12_RESIDENCY_PRIORITY_HIGH, &FIRST);
+        priority(device, texture, "Textures/writable", committed_class(), &FIRST);
     }
 }
 
@@ -343,9 +355,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retired_heaps_stop_outranking_live_data() {
-        assert_eq!(heap_class(true), D3D12_RESIDENCY_PRIORITY_HIGH);
-        assert_eq!(heap_class(false), D3D12_RESIDENCY_PRIORITY_NORMAL);
+    fn nvidia_wine_keeps_high_priority_on_the_shared_heap_only() {
+        // Both the adapter and the override are process-wide, latched at first use.
+        const CHILD: &str = "TEST_RESIDENCY_CASE";
+        let cases = [
+            // Wine, override, shared heap enabled, committed target enabled.
+            (true, None, true, false),
+            (false, None, true, true),
+            (true, Some(" 1 "), true, true),
+            (true, Some(" Off "), false, false),
+            (false, Some("0"), false, false),
+        ];
+        let Ok(index) = std::env::var(CHILD) else {
+            for (i, (_, value, _, _)) in cases.iter().enumerate() {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "residency::tests::nvidia_wine_keeps_high_priority_on_the_shared_heap_only"])
+                    .env(CHILD, i.to_string())
+                    .env_remove("LARP_RESIDENCY_ALIAS_POOL");
+                if let Some(value) = value {
+                    cmd.env("LARP_RESIDENCY_ALIAS_POOL", value);
+                }
+                let result = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "case {i}: {stdout}\n{}", String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+        let (wine, _, heap, committed) = cases[index.parse::<usize>().unwrap()];
+        crate::vendor::select_test_rtx(wine);
+        // An 8 GiB card normally shares the heap. Retired heaps lose HIGH.
+        assert_eq!(heap_class(true), heap.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(heap_class(false), heap.then_some(D3D12_RESIDENCY_PRIORITY_NORMAL));
+        assert_eq!(committed_class(), committed.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
     }
 
     #[test]

@@ -624,6 +624,11 @@
   letter-spacing: -0.015em;
   text-wrap: balance;
 }
+.preset-label {
+  margin: 0 6px 8px;
+  color: var(--fg-muted);
+  font: 700 14px/1.4 var(--font-sans);
+}
 .looks {
   display: flex;
   flex-wrap: wrap;
@@ -676,6 +681,7 @@
 }
 .looks .look.custom {
   display: flex;
+  justify-content: center;
   align-items: center;
   flex: 0 1 auto;
   min-width: 146px;
@@ -686,9 +692,26 @@
 .looks .look.custom:not([aria-checked='true']) {
   box-shadow: inset 0 0 0 1.5px var(--border-strong);
 }
+.looks .look.custom:enabled {
+  color: var(--fg);
+}
+.looks .look:disabled {
+  cursor: default;
+}
 .looks .look.custom[aria-checked='true'] {
+  opacity: 1;
   background: var(--slab);
   color: var(--accent-fg);
+}
+#settings-content #row-preset {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+#row-preset .segmented {
+  flex: 1;
+}
+#row-preset .custom[aria-checked='true'] {
+  opacity: 1;
 }
 .look:focus-visible {
   outline-offset: 3px;
@@ -861,6 +884,13 @@
   width: 226px;
   max-width: 100%;
   min-width: 0;
+}
+/* Keep the model generation visible even when the other pickers shrink. */
+#settings-content :is(#row-rrPreset, #row-dlssPreset) .picker {
+  width: 264px;
+}
+:is(#row-rrPreset, #row-dlssPreset) .choice {
+  font-size: 14px;
 }
 .picker {
   position: relative;
@@ -1680,6 +1710,9 @@
   font-stretch: 118%;
   letter-spacing: 0;
   text-transform: uppercase;
+}
+:root[lang="vi"] :is(.nv, .look span, #topbar-launch) {
+  font-family: var(--font-sans);
 }
 #topbar-launch > * {
   transform: skewX(12deg);

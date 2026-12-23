@@ -2,9 +2,9 @@ import type { Bindings } from '../../types'
 
 // Bootstrap supplies singleKeyActions but no default bindings. Contract tests
 // compare both the actions and every default with bindings.rs.
-export const bindingDefaults: Omit<Bindings, 'enabled' | 'keys'> = {
-  sensitivity: 0.135, nativeAim: true, aimSensitivity: 0.0015, invertY: false,
-  menuMouse: true, prompts: 'auto', keyboardDriving: true, vehicleAutoCenter: 'auto',
+export const bindingDefaults: Omit<Bindings, 'keys'> = {
+  enabled: true, sensitivity: 0.135, nativeAim: true, aimSensitivity: 0.0015, invertY: false,
+  menuMouse: true, prompts: 'auto', keyboardDriving: true, vehicleAutoCenter: 'auto', gasRiseMs: 0,
   nativeActions: true, aircraftBumperYaw: false, aircraftTenkeyless: false, autoPadLayout: true, wheelWeaponSwitch: true, sprintMode: 'tap',
 }
 

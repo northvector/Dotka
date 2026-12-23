@@ -58,6 +58,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
     s.dlss_preset.clone_from(&opt.dlss_preset);
+    s.rr_preset.clone_from(&opt.rr_preset);
     s.dlss_int8.clone_from(&opt.dlss_int8);
     s.stream_budget = opt.stream_budget.unwrap_or_default();
     s.card_budget = opt.card_budget.unwrap_or_default();
@@ -269,6 +270,7 @@ mod tests {
             driver: None,
             driver_version: None,
             additional_adapters: vec![],
+            memory_modules: vec![],
         }
     }
 

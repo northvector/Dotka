@@ -4,7 +4,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { settingCopy } from './copy'
 
-export function renderSubviewLink(key: 'keybinds' | 'experimental' | 'version'): string {
+export function renderSubviewLink(key: 'keybinds' | 'buttons' | 'experimental' | 'version'): string {
   return `<div class="setting-row" data-row-key="${key}">
     <div class="setting-info"><span class="setting-label">${tx(settingCopy[key].label)}</span></div>
     <div class="setting-control-cell">

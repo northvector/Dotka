@@ -2,7 +2,8 @@
 //! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
 //!
 //! On a menu the item under the cursor is selected (`mouselook`'s screen
-//! hook), left click is A, right click B, the wheel the d-pad's up and
+//! hook), left click is A on it (once the menu has selected it), right
+//! click B, the wheel the d-pad's up and
 //! down, the side buttons the shoulders. On the map the cursor is the map's
 //! own: dragging with the left (or middle) button pans it 1:1, the wheel
 //! zooms about the cursor, a left click (no drag) is A (a waypoint), right
@@ -41,6 +42,14 @@ const MK_MBUTTON: usize = 0x0010;
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 /// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
+/// A click on a menu waits for the menu to select the item under the cursor
+/// (its screen hook takes the cursor) and then this long, a frame at 30 fps,
+/// before A: an A in the same frame as the selection can go to the item
+/// selected before, or to none.
+const CLICK_SETTLE: Duration = Duration::from_millis(35);
+/// Where no screen hook takes the cursor (a menu it does not know), A goes
+/// after this.
+const CLICK_WAIT: Duration = Duration::from_millis(150);
 /// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
@@ -72,6 +81,14 @@ pub fn cursor_norm() -> [f32; 2] {
     [f32::from_bits(CURSOR_X.load(Ordering::Relaxed)), f32::from_bits(CURSOR_Y.load(Ordering::Relaxed))]
 }
 
+/// Whether a click on a menu waits for the screen hook: it then says in the
+/// log what it found under the cursor.
+pub fn click_pending() -> bool {
+    CLICK_PENDING.load(Ordering::Relaxed)
+}
+
+static CLICK_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// The cursor, if it moved since a menu last took it.
 pub fn take_hover_if_moved() -> Option<[f32; 2]> {
     let seq = HOVER_SEQ.load(Ordering::Acquire);
@@ -97,7 +114,41 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
+/// What fingers on a PlayStation pad's touchpad ask of the map since it last
+/// took it: the pan, as a drag about the middle of the screen, and the zoom,
+/// in the wheel's units (positive: in).
+static TOUCH: Mutex<([f32; 2], i32)> = Mutex::new(([0.0; 2], 0));
+
+/// The touchpad on the open map: `pan` of its width and height, `zoom` in the
+/// wheel's units. The map's cursor is the pad's then, in the middle.
+pub(super) fn touch_map(pan: [f32; 2], zoom: i32) {
+    if (pan == [0.0; 2] && zoom == 0) || !pan.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    on_pad_activity();
+    // A drag pulls the map along; the view goes with the finger the other way.
+    let pulls = super::options::chosen(larp_game::settings::ControllerOption::TouchInvert) == Some(1.0);
+    let way = if pulls { 1.0 } else { -1.0 };
+    let mut touch = lock(&TOUCH);
+    touch.0[0] += pan[0] * way;
+    touch.0[1] += pan[1] * way;
+    touch.1 = touch.1.saturating_add(zoom);
+}
+
+/// The touchpad's drag and zoom since they were last taken.
+pub fn take_touch() -> (Option<DragStep>, i32) {
+    let (pan, zoom) = std::mem::replace(&mut *lock(&TOUCH), ([0.0; 2], 0));
+    let step = (pan != [0.0; 2]).then(|| DragStep {
+        prev_norm: [0.5; 2],
+        cur_norm: [0.5 + pan[0], 0.5 + pan[1]],
+        dx_px: (pan[0] * 1920.0).round() as i32,
+        dy_px: (pan[1] * 1080.0).round() as i32,
+    });
+    (step, zoom)
+}
+
 fn clear_map_inputs() {
+    *lock(&TOUCH) = ([0.0; 2], 0);
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
 }
@@ -190,6 +241,10 @@ struct Ui {
     /// The wheel's press: up or down, and since when; then a gap until.
     wheel_now: Option<(bool, Instant)>,
     wheel_free_at: Option<Instant>,
+    /// A left click on a menu waiting to be A: the cursor's number the
+    /// screen hook has to take first, when it was clicked, and when the hook
+    /// took it.
+    click: Option<(u64, Instant, Option<Instant>)>,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -205,6 +260,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wheel_rest: 0,
     wheel_now: None,
     wheel_free_at: None,
+    click: None,
 });
 
 impl Ui {
@@ -265,6 +321,10 @@ impl Ui {
     /// the change is never a click in it).
     fn sync(&mut self, mode: UiMode) {
         if self.mode != mode {
+            if self.click.is_some() {
+                tracing::info!(from = ?self.mode, to = ?mode, "menu mouse: a click was dropped, the menu closed or changed first");
+            }
+            CLICK_PENDING.store(false, Ordering::Relaxed);
             *self = Ui { mode, ..Default::default() };
             clear_map_inputs();
             if mode != UiMode::Map {
@@ -293,7 +353,15 @@ fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
 fn ignored_while_held(message: u32) -> bool {
     matches!(
         message,
-        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+        wm::WM_LBUTTONDOWN
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_LBUTTONDBLCLK
+            | wm::WM_RBUTTONDBLCLK
+            | wm::WM_MBUTTONDBLCLK
+            | wm::WM_XBUTTONDBLCLK
+            | wm::WM_MOUSEWHEEL
     )
 }
 
@@ -321,6 +389,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         }
     };
     let map = mode == UiMode::Map;
+    // A quick second click comes as a double click where the window class
+    // asks for them: it is a click all the same.
+    let message = match message {
+        wm::WM_LBUTTONDBLCLK => wm::WM_LBUTTONDOWN,
+        wm::WM_RBUTTONDBLCLK => wm::WM_RBUTTONDOWN,
+        wm::WM_MBUTTONDBLCLK => wm::WM_MBUTTONDOWN,
+        wm::WM_XBUTTONDBLCLK => wm::WM_XBUTTONDOWN,
+        other => other,
+    };
     match message {
         wm::WM_MOUSEMOVE => {
             if map {
@@ -357,7 +434,11 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
-                ui.pulse(A);
+                // The screen hook selects what is under the cursor first,
+                // also where the cursor has not moved since it last did.
+                let seq = HOVER_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+                ui.click = Some((seq, Instant::now(), None));
+                CLICK_PENDING.store(true, Ordering::Relaxed);
             }
         }
         wm::WM_LBUTTONUP => {
@@ -422,9 +503,21 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     }
     ui.poll_buttons(buttons_held);
     let now = Instant::now();
+    if let Some((seq, clicked, taken)) = ui.click {
+        let taken = taken.or_else(|| (HOVER_TAKEN.load(Ordering::Acquire) >= seq).then_some(now));
+        let ready = taken.map_or(now.duration_since(clicked) >= CLICK_WAIT, |at| now.duration_since(at) >= CLICK_SETTLE);
+        if ready {
+            ui.click = None;
+            CLICK_PENDING.store(false, Ordering::Relaxed);
+            ui.pulse(A);
+            log_click(taken.is_some(), now.duration_since(clicked));
+        } else {
+            ui.click = Some((seq, clicked, taken));
+        }
+    }
     ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
-    if mode == UiMode::Menu && ui.lmb.down {
+    if mode == UiMode::Menu && ui.lmb.down && ui.click.is_none() {
         buttons |= A;
     }
     if ui.rmb {
@@ -465,9 +558,42 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     pad
 }
 
+/// The first clicks on menus in the log, with whether the screen hook took
+/// the cursor first.
+fn log_click(selected_first: bool, waited: Duration) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+        tracing::info!(selected_first, waited_ms = waited.as_millis() as u64, "menu mouse: a left click is A");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touches_add_up_to_one_drag_and_zoom_until_the_map_takes_them() {
+        use larp_game::settings::ControllerOption::TouchInvert;
+        // A touch also takes the map's cursor from the mouse.
+        let _guard = lock(&CURSOR_TEST);
+        touch_map([0.0; 2], 0);
+        assert_eq!(take_touch(), (None, 0));
+        touch_map([0.1, -0.05], 60);
+        let (step, zoom) = take_touch();
+        assert_eq!(step.map(|s| (s.dx_px, s.dy_px, zoom)), Some((-192, 54, 60)));
+        super::super::options::set(TouchInvert, Some(1.0));
+        touch_map([0.1, -0.05], 0);
+        touch_map([0.1, 0.0], 60);
+        touch_map([f32::NAN, 0.0], 5);
+        let (step, zoom) = take_touch();
+        let step = step.unwrap();
+        assert_eq!(zoom, 60);
+        assert_eq!(step.prev_norm, [0.5; 2]);
+        assert!((step.cur_norm[0] - 0.7).abs() < 1e-6 && (step.cur_norm[1] - 0.45).abs() < 1e-6);
+        assert_eq!((step.dx_px, step.dy_px), (384, -54));
+        super::super::options::set(TouchInvert, None);
+        assert_eq!(take_touch(), (None, 0));
+    }
 
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {
@@ -501,6 +627,42 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_click_is_a_once_the_menu_has_selected_what_is_under_it() {
+        let _guard = lock(&CURSOR_TEST);
+        let window = std::ptr::null_mut();
+        let left = 1 << 1;
+        let a = |held: u32| pad(UiMode::Menu, held).buttons & A != 0;
+        let _ = pad(UiMode::None, 0);
+        // The screen hook takes the cursor, then a frame later A, held while
+        // the button is.
+        assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+        assert!(click_pending() && !a(left));
+        assert!(take_hover_if_moved().is_some());
+        assert!(!a(left));
+        std::thread::sleep(CLICK_SETTLE);
+        assert!(a(left) && !click_pending());
+        assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONUP, 0, 0));
+        std::thread::sleep(PULSE);
+        assert!(!a(0));
+        // A quick second click is a click; without a screen hook A comes all
+        // the same.
+        assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONDBLCLK, MK_LBUTTON, 0));
+        assert!(!a(left));
+        std::thread::sleep(CLICK_WAIT);
+        assert!(a(left));
+        // A menu that closes first takes the click with it.
+        assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+        let _ = pad(UiMode::None, 0);
+        assert!(!click_pending());
+        // The map's click is as before: on button-up.
+        assert!(window_message(UiMode::Map, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+        assert!(!click_pending() && pad(UiMode::Map, left).buttons & A == 0);
+        assert!(window_message(UiMode::Map, window, wm::WM_LBUTTONUP, 0, 0));
+        assert!(pad(UiMode::Map, 0).buttons & A != 0);
+        let _ = pad(UiMode::None, 0);
+    }
+
+    #[test]
     fn menu_hold_still_ends_even_when_button_up_is_lost() {
         let mut ui = Ui { mode: UiMode::Menu, ..Default::default() };
         ui.lmb.press((100, 100), [0.5; 2]);
@@ -510,7 +672,7 @@ mod tests {
 
     #[test]
     fn presses_and_the_wheel_wait_out_the_pipeline_hold_but_releases_do_not() {
-        for down in [wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_MBUTTONDOWN, wm::WM_XBUTTONDOWN, wm::WM_MOUSEWHEEL] {
+        for down in [wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_MBUTTONDOWN, wm::WM_XBUTTONDOWN, wm::WM_LBUTTONDBLCLK, wm::WM_MOUSEWHEEL] {
             assert!(ignored_while_held(down));
         }
         for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {

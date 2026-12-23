@@ -124,6 +124,12 @@ pub(super) fn prepare() {
     });
 }
 
+#[cfg(test)]
+pub(super) fn prepare_test_deadline() {
+    std::thread::spawn(|| end_after(&DEADLINE, &ARMED, Duration::from_millis(500), || terminate()));
+    assert!(runs_within(&DEADLINE, START));
+}
+
 fn runs_within(running: &OnceLock<Thread>, most: Duration) -> bool {
     let start = Instant::now();
     while running.get().is_none() {

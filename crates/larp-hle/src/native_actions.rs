@@ -541,6 +541,8 @@ struct EngineState {
     /// Cached control indices populated once controls exist.
     controls_ptr: u64,
     layout_seat: Option<Seat>,
+    // Unlike controls_ptr and wanted, this survives an unreadable header.
+    layout_table: Option<(usize, u64)>,
     logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
@@ -561,6 +563,20 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
+}
+
+impl EngineState {
+    fn observe_layout_table(&mut self, world: bool, header: Option<(usize, u64)>) {
+        if !world {
+            self.layout_table = None;
+            self.logged_layouts = [None; 3];
+        } else if let Some(table) = header
+            && self.layout_table != Some(table)
+        {
+            self.layout_table = Some(table);
+            self.logged_layouts = [None; 3];
+        }
+    }
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -764,7 +780,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
-            let changed = update_control_indices(base as u64, &mut st, layout_seat);
+            let header = controls_header(base as u64);
+            st.observe_layout_table(world, header);
+            let changed = update_control_indices(header, &mut st, layout_seat);
             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
             let (context, matched_ctl) = scan.stick;
             let previous = trigger_context();
@@ -790,14 +808,11 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 );
             }
             let patch_native = cfg.enabled && subscribed;
-            if !world {
-                st.logged_layouts = [None; 3];
-            }
             if changed && layout_seat.is_none() {
                 LAYOUT.store(0, Ordering::Release);
             }
             if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
-                if let Some((count, cptr)) = controls_header(base as u64) {
+                if let Some((count, cptr)) = header {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
                     if let Some(seat) = layout_seat
                         && let Some(slot) = layout_slot(seat)
@@ -932,8 +947,8 @@ unsafe fn control_enabled(cptr: u64, count: usize, ctl: u16) -> bool {
 
 /// Slot and layout membership is constant while the control table and context
 /// stay the same. Only mapping activation needs to be polled after that.
-unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<Seat>) -> bool {
-    let (count, cptr) = unsafe { controls_header(base) }.unwrap_or_default();
+unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineState, seat: Option<Seat>) -> bool {
+    let (count, cptr) = header.unwrap_or_default();
     if st.controls_ptr == cptr && st.wanted.len() == count && st.layout_seat == seat {
         return false;
     }
@@ -2297,6 +2312,49 @@ mod tests {
     }
 
     #[test]
+    fn foot_memory_survives_gaps_and_seat_changes_but_not_a_new_table_or_world() {
+        let first = [[0u8; CONTROL_SIZE]; 5];
+        let second = [[0u8; CONTROL_SIZE]; 4];
+        let table = Some((4, first.as_ptr() as u64));
+        let foot = Some(Seat::None);
+        let mut classic = LayoutMasks::default();
+        for &(_, source) in FOOT {
+            classic.common[source as usize] = 1 << source;
+        }
+        let standard = standard_without_reload();
+        let unreadable = LayoutMasks::default();
+        for replacement in [Some((4, second.as_ptr() as u64)), Some((5, first.as_ptr() as u64))] {
+            let mut st = EngineState::default();
+            let mut poll = |world, header, seat, masks: &LayoutMasks| {
+                st.observe_layout_table(world, header);
+                // SAFETY: both arrays live through the loop and cover the supplied counts.
+                unsafe { update_control_indices(header, &mut st, seat) };
+                let prev = st.logged_layouts[0].unwrap_or_default();
+                if header.is_some() && seat == foot {
+                    st.logged_layouts[0] = Some(masks.resolve_from(foot, prev));
+                }
+                st.logged_layouts[0].unwrap_or_default()
+            };
+            let check = |layout, expected| {
+                assert_eq!(layout, expected);
+                mnk::tests::assert_foot_keys_and_caps(layout);
+            };
+            check(poll(true, table, foot, &standard), standard_routes());
+            check(poll(true, None, foot, &unreadable), standard_routes());
+            check(poll(true, table, foot, &unreadable), standard_routes());
+            poll(true, table, Some(Seat::Driver), &unreadable);
+            check(poll(true, table, foot, &unreadable), standard_routes());
+            poll(true, None, foot, &unreadable);
+            check(poll(true, replacement, foot, &unreadable), PadLayout::default());
+            check(poll(true, replacement, foot, &standard), standard_routes());
+            check(poll(true, replacement, foot, &classic), PadLayout::default());
+            poll(true, replacement, foot, &standard);
+            poll(false, replacement, None, &unreadable);
+            check(poll(true, replacement, foot, &unreadable), PadLayout::default());
+        }
+    }
+
+    #[test]
     fn kept_standard_layout_labels_prompts_with_distinct_keys() {
         let kept = LayoutMasks::default().resolve_from(Some(Seat::None), standard_routes());
         let caps = larp_game::prompts::KeyCapLayout::foot(|from| kept.source(from));
@@ -2636,7 +2694,9 @@ mod tests {
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut image = crate::title_image::TitleImage::new(CONTROLS_COUNT..SOURCES_CAP + 16);
+            let base = image.base() as u64;
+            let headers = image.bytes_mut();
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];
@@ -2662,7 +2722,6 @@ mod tests {
             headers[4..12].copy_from_slice(&(controls.0.as_ptr() as u64).to_le_bytes());
             headers[MAP..MAP + 4].copy_from_slice(&1u32.to_le_bytes());
             headers[MAP + 8..MAP + 16].copy_from_slice(&(group.0.as_ptr() as u64).to_le_bytes());
-            let base = headers.as_ptr() as u64 - CONTROLS_COUNT as u64;
             // SAFETY: both header RVAs point into headers and all referenced arrays stay live.
             let result = unsafe { scan_minigame_active(base, &[], &[]) };
             assert_eq!(result.stick, (StickContext::Idle, None));

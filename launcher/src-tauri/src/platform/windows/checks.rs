@@ -658,6 +658,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.extend(crate::pcsetup::check_memory_channels(crate::memory::detect()));
     checks
 }
 

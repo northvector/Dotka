@@ -527,6 +527,13 @@ impl Pacer {
         Some(Duration::ZERO)
     }
 
+    /// The gate already resolved timer noise and missed deadlines. Do
+    /// not apply the legacy phase correction a second time.
+    pub(super) fn presented(&mut self, anchor: Instant) {
+        self.target = None;
+        self.released(anchor);
+    }
+
     /// Anchor to the actual release after a hitch or a truncated wait.
     pub(super) fn released(&mut self, now: Instant) {
         if let Some(went) = self.went.replace(now) {

@@ -47,6 +47,8 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     'autoRuntimes',
     'gpuCrashDiagnostics',
     'gpuCrashAuto',
+    'gameDisplay',
+    'gameDisplayName',
   ])
   if (state.config.activeProfile === 'Default' && Object.keys(state.boot.defaultLaunch)
     .some(key => !localLaunchKeys.has(key) && isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
@@ -124,7 +126,9 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
   const write = state.settingsQueue.then(async () => {
-    if (state.config.activeProfile === 'Default' && Object.values(batch).some(value => value !== 'default')) {
+    // As the backend's migrate_profiles: settings that profiles do not carry leave Default as it is.
+    if (state.config.activeProfile === 'Default' && Object.entries(batch)
+      .some(([key, value]) => value !== 'default' && state.definitions.get(key)?.inProfiles !== false)) {
       forkDefaultProfile()
       await saveConfig()
     }

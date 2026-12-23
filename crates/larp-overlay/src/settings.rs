@@ -6,6 +6,8 @@ use crate::geometry::{Point, Size};
 use crate::theme::Theme;
 use crate::{KeyHint, Limiter, Vram};
 
+pub use crate::pad::PadLook;
+
 mod draw;
 mod layout;
 #[cfg(test)]
@@ -72,6 +74,9 @@ pub enum Control {
     Switch(bool),
     Slider { value: String, fraction: f32 },
     Key { text: String, listening: bool },
+    /// The controller buttons an action is on, as pictures (numbered as
+    /// [`crate::pad`] has them), pressed to bind another: like [`Control::Key`].
+    Pad { buttons: Vec<u8>, look: PadLook, listening: bool },
     Button(String),
     /// Shown, not changeable here.
     Fixed(String),

@@ -25,6 +25,8 @@ const EXPORT_ASSETS: u16 = 56;
 const IMPORT_ASSETS: u16 = 57;
 const IMPORT_ASSETS_2: u16 = 71;
 const DO_ABC: u16 = 82;
+/// `DoABC` without its flags and name: the ABC file alone.
+const DO_ABC_1: u16 = 72;
 /// SWF tags that define one character with its id first in the body: shapes,
 /// bitmaps, buttons, fonts, texts, sounds, sprites, morph shapes, video
 /// streams and binary data.
@@ -464,6 +466,19 @@ impl<'a> Movie<'a> {
     /// run out.
     #[must_use]
     pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+        self.with_sprite_copies_and_symbols(copies, &[], abc)
+    }
+
+    /// [`Movie::with_sprite_copies`], and for each of `symbols` a sprite of
+    /// one frame that places nothing, bound to its class and exported under
+    /// each of its names, after the copies.
+    #[must_use]
+    pub fn with_sprite_copies_and_symbols(
+        &self,
+        copies: &[SpriteCopy],
+        symbols: &[EmptySymbol],
+        abc: &[u8],
+    ) -> Option<Vec<u8>> {
         let mut next = self.highest_character()?.checked_add(1)?;
         let mut take = || {
             let id = next;
@@ -510,18 +525,30 @@ impl<'a> Movie<'a> {
             added.extend(tag_bytes(DEFINE_SPRITE, &sprite)?);
             names.push((id, &copy.class));
         }
-        let mut table = u16::try_from(names.len()).ok()?.to_le_bytes().to_vec();
-        for (id, name) in &names {
-            if name.contains(&0) {
-                return None;
-            }
-            table.extend(id.to_le_bytes());
-            table.extend(*name);
-            table.push(0);
+        let mut exports = names.clone();
+        for symbol in symbols {
+            let id = take()?;
+            let [low, high] = id.to_le_bytes();
+            // One frame: a ShowFrame, then the end.
+            added.extend(tag_bytes(DEFINE_SPRITE, &[low, high, 1, 0, 0x40, 0, 0, 0])?);
+            names.push((id, &symbol.class));
+            exports.extend(symbol.exports.iter().map(|name| (id, name.as_slice())));
         }
-        added.extend(tag_bytes(EXPORT_ASSETS, &table)?);
+        let table = |entries: &[(u16, &[u8])]| -> Option<Vec<u8>> {
+            let mut table = u16::try_from(entries.len()).ok()?.to_le_bytes().to_vec();
+            for (id, name) in entries {
+                if name.contains(&0) {
+                    return None;
+                }
+                table.extend(id.to_le_bytes());
+                table.extend(*name);
+                table.push(0);
+            }
+            Some(table)
+        };
+        added.extend(tag_bytes(EXPORT_ASSETS, &table(&exports)?)?);
         added.extend(tag_bytes(DO_ABC, abc)?);
-        added.extend(tag_bytes(SYMBOL_CLASS, &table)?);
+        added.extend(tag_bytes(SYMBOL_CLASS, &table(&names)?)?);
 
         // Before the first frame ends; a movie of one frame may not say so.
         let show_frame = self
@@ -538,6 +565,156 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+}
+
+impl Movie<'_> {
+    /// A copy of the movie in which the sprites bound to each class of
+    /// `renames` (its full name, then a new one of the same length in the
+    /// same package) are bound to its new name, every `DoABC` calls that
+    /// class by its new name (in its constant pool), and the names those
+    /// sprites are exported under end in `suffix`: the old names are then
+    /// free for other sprites. `None` when a rename is not of that kind, or
+    /// a table or a constant pool cannot be read.
+    #[must_use]
+    pub fn with_classes_renamed(&self, renames: &[(Vec<u8>, Vec<u8>)], suffix: &[u8]) -> Option<Renamed> {
+        let mut short: Vec<(&[u8], &[u8])> = Vec::with_capacity(renames.len());
+        for (old, new) in renames {
+            let dot = old.iter().rposition(|&byte| byte == b'.')?;
+            if old.len() != new.len() || old == new || old.contains(&0) || new.contains(&0)
+                || new.get(..=dot)? != old.get(..=dot)?
+            {
+                return None;
+            }
+            short.push((old.get(dot + 1..)?, new.get(dot + 1..)?));
+        }
+        if suffix.contains(&0) {
+            return None;
+        }
+        let renamed = |name: &[u8]| renames.iter().position(|(old, _)| old.as_slice() == name);
+        let mut bound: HashMap<u16, usize> = HashMap::new();
+        for body in self.bodies(SYMBOL_CLASS) {
+            character_names(body, |id, name| {
+                if let Some(at) = renamed(name) {
+                    bound.insert(id, at);
+                }
+            })?;
+        }
+        let mut exports: Vec<Option<Vec<Vec<u8>>>> = vec![None; renames.len()];
+        for &at in bound.values() {
+            exports[at] = Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(self.bytes.len() + 64);
+        out.extend(self.bytes.get(..self.first)?);
+        for tag in &self.tags {
+            let body = self.bytes.get(tag.body.clone())?;
+            let changed = match tag.code {
+                SYMBOL_CLASS => Some(rename_table(body, |_, name| renamed(name).map(|at| renames[at].1.clone()))?),
+                EXPORT_ASSETS => Some(rename_table(body, |id, name| {
+                    let &at = bound.get(&id)?;
+                    exports[at].as_mut()?.push(name.to_vec());
+                    Some([name, suffix].concat())
+                })?),
+                DO_ABC => {
+                    // Flags, then a NUL-terminated name, then the ABC file.
+                    let start = 4 + body.get(4..)?.iter().position(|&byte| byte == 0)? + 1;
+                    let mut body = body.to_vec();
+                    rename_strings(body.get_mut(start..)?, &short)?;
+                    Some(body)
+                }
+                DO_ABC_1 => {
+                    let mut body = body.to_vec();
+                    rename_strings(&mut body, &short)?;
+                    Some(body)
+                }
+                _ => None,
+            };
+            match changed {
+                Some(body) => out.extend(tag_bytes(tag.code, &body)?),
+                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        let found = renames
+            .iter()
+            .zip(exports)
+            .filter_map(|((old, _), names)| Some((old.clone(), names?)))
+            .collect();
+        Some(Renamed { movie: out, found })
+    }
+}
+
+/// What [`Movie::with_classes_renamed`] made.
+pub struct Renamed {
+    pub movie: Vec<u8>,
+    /// Each class renamed that a sprite was bound to, by its old name, with
+    /// the names that sprite was exported under before.
+    pub found: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+/// A sprite that places nothing, bound to `class` and exported under each
+/// of `exports` ([`Movie::with_sprite_copies_and_symbols`]).
+pub struct EmptySymbol {
+    /// The full class name, package and all, without a NUL.
+    pub class: Vec<u8>,
+    pub exports: Vec<Vec<u8>>,
+}
+
+/// A `SymbolClass` or `ExportAssets` table with each name that `rename`
+/// gives another for replaced by it.
+fn rename_table(body: &[u8], mut rename: impl FnMut(u16, &[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut out = body.get(..2)?.to_vec();
+    character_names(body, |id, name| {
+        out.extend(id.to_le_bytes());
+        match rename(id, name) {
+            Some(new) => out.extend(new),
+            None => out.extend(name),
+        }
+        out.push(0);
+    })?;
+    Some(out)
+}
+
+/// Each string of the constant pool of `abc` (an ABC file) that is the old
+/// name of one of `renames` becomes its new name, of the same length.
+/// `None` when the pool runs past the end.
+fn rename_strings(abc: &mut [u8], renames: &[(&[u8], &[u8])]) -> Option<()> {
+    // The minor and the major version, then the integers and the unsigned
+    // ones (counted with the unused first entry), the doubles, the strings.
+    let mut at = 4;
+    for _ in 0..2 {
+        let count = u30(abc, &mut at)?;
+        for _ in 1..count {
+            u30(abc, &mut at)?;
+        }
+    }
+    let doubles = u30(abc, &mut at)?;
+    at = at.checked_add(8 * usize::try_from(doubles.saturating_sub(1)).ok()?)?;
+    let strings = u30(abc, &mut at)?;
+    for _ in 1..strings {
+        let len = usize::try_from(u30(abc, &mut at)?).ok()?;
+        let end = at.checked_add(len)?;
+        let text = abc.get_mut(at..end)?;
+        if let Some((_, new)) = renames.iter().find(|(old, _)| **old == *text) {
+            text.copy_from_slice(new);
+        }
+        at = end;
+    }
+    Some(())
+}
+
+/// An ABC variable-length integer at `at`, which moves past it.
+fn u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in [0, 7, 14, 21, 28] {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// A sprite of a movie, to copy into another one under a class name
@@ -657,10 +834,23 @@ fn delta(from: Point, to: Point) -> Option<[i32; 2]> {
 /// starts, or a coordinate does not fit the record's fields.
 #[must_use]
 pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> {
-    if !contours.iter().all(Contour::closed) {
+    shape_fills(id, &[(rgba, contours)])
+}
+
+/// [`shape`] in several solid colours: each group of contours in its own.
+/// The groups must not overlap. `None` also for no group, or more than 3.
+#[must_use]
+pub fn shape_fills(id: u16, fills: &[([u8; 4], &[Contour])]) -> Option<ShapeBody> {
+    let fill_bits = match fills.len() {
+        1 => 1,
+        2 | 3 => 2,
+        _ => return None,
+    };
+    let contours = || fills.iter().flat_map(|&(_, contours)| contours);
+    if !contours().all(Contour::closed) {
         return None;
     }
-    let points = || contours.iter().flat_map(Contour::points);
+    let points = || contours().flat_map(Contour::points);
     let bounds = [
         points().map(|p| p.x).min().unwrap_or(0),
         points().map(|p| p.x).max().unwrap_or(0),
@@ -679,14 +869,23 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
     for value in bounds {
         bits.signed(value, count);
     }
-    // Byte-aligned from here: one solid fill style, no line styles, then
-    // one fill-index bit and no line-index bits.
+    // Byte-aligned from here: the solid fill styles, no line styles, then
+    // the fill-index bits and no line-index bits.
     bits.free = 0;
-    bits.bytes.extend([1, 0]);
-    bits.bytes.extend(rgba);
-    bits.bytes.extend([0, 0x10]);
-    for (index, contour) in contours.iter().enumerate() {
-        let first = index == 0;
+    bits.bytes.push(u8::try_from(fills.len()).ok()?);
+    for &(rgba, _) in fills {
+        bits.bytes.push(0);
+        bits.bytes.extend(rgba);
+    }
+    bits.bytes.extend([0, fill_bits << 4]);
+    // The fill style (from 1) in force, set by the first contour of a group.
+    let mut filling = 0;
+    let styled = (1u32..)
+        .zip(fills)
+        .flat_map(|(style, &(_, contours))| contours.iter().map(move |contour| (style, contour)));
+    for (style, contour) in styled {
+        let first = style != filling;
+        filling = style;
         bits.put(0, 1);
         bits.put(
             if first {
@@ -701,7 +900,7 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
         bits.signed(contour.start.x, count);
         bits.signed(contour.start.y, count);
         if first {
-            bits.put(1, 1);
+            bits.put(style, u32::from(fill_bits));
         }
         let mut at = contour.start;
         for edge in &contour.edges {
@@ -750,10 +949,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, DO_ABC, Depth, END, EXPORT_ASSETS, Edge,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, DO_ABC, DO_ABC_1, Depth, END, EXPORT_ASSETS, Edge,
+        EmptySymbol,
         IMPORT_ASSETS, IMPORT_ASSETS_2, Movie, PLACE_OBJECT, PLACE_OBJECT_2, PLACE_OBJECT_3,
         Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy,
-        Tag, names_movie, shape, tags,
+        Tag, names_movie, shape, shape_fills, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -801,13 +1001,21 @@ mod tests {
         }
     }
 
-    /// The flags of each style change record of a written shape, decoded
-    /// apart from the writer: after the id, the bounds (`bounds_bytes` of
-    /// them) and 8 bytes of styles, records of one fill bit and no line
-    /// bits.
-    fn record_flags(body: &ShapeBody, bounds_bytes: usize) -> Vec<u32> {
+    /// Decode style changes independently of the writer. Each move either
+    /// selects FillStyle0 (Some) or keeps the previous contour's fill (None).
+    fn fill_changes(body: &ShapeBody, bounds_bytes: usize, colours: &[[u8; 4]]) -> Vec<Option<u32>> {
         let bytes = &body.bytes;
-        let mut at = (2 + bounds_bytes + 8) * 8;
+        let mut offset = 2 + bounds_bytes;
+        assert_eq!(usize::from(bytes[offset]), colours.len());
+        offset += 1;
+        for colour in colours {
+            assert_eq!(bytes[offset], 0, "solid fill");
+            assert_eq!(&bytes[offset + 1..offset + 5], colour);
+            offset += 5;
+        }
+        let fill_bits: u8 = if colours.len() == 1 { 1 } else { 2 };
+        assert_eq!(&bytes[offset..offset + 2], &[0, fill_bits << 4]);
+        let mut at = (offset + 2) * 8;
         let mut take = |count: usize| {
             let mut value = 0;
             for _ in 0..count {
@@ -821,14 +1029,16 @@ mod tests {
             if take(1) == 0 {
                 let flags = take(5);
                 if flags == 0 {
+                    // Six zero bits end the records, followed only by byte padding.
+                    assert_eq!(at.div_ceil(8), bytes.len());
+                    let padding = bytes.len() * 8 - at;
+                    assert_eq!(bytes[bytes.len() - 1] & ((1 << padding) - 1), 0);
                     return found;
                 }
-                found.push(flags);
-                if flags & 1 != 0 {
-                    let width = take(5) as usize;
-                    take(2 * width);
-                }
-                take(usize::from(flags & 2 != 0) + usize::from(flags & 4 != 0));
+                assert!(matches!(flags, 0b00001 | 0b00011));
+                let width = take(5) as usize;
+                take(2 * width);
+                found.push((flags == 0b00011).then(|| take(usize::from(fill_bits))));
             } else if take(1) == 1 {
                 let width = take(4) as usize + 2;
                 let both = take(1) == 1;
@@ -1246,6 +1456,84 @@ mod tests {
         }
     }
 
+    /// An ABC file whose constant pool has no numbers and these strings,
+    /// then two bytes of the rest.
+    fn abc_with(strings: &[&[u8]]) -> Vec<u8> {
+        let mut abc = vec![0x10, 0, 0x2E, 0, 0, 0, 0, u8::try_from(strings.len() + 1).unwrap()];
+        for text in strings {
+            abc.push(u8::try_from(text.len()).unwrap());
+            abc.extend(*text);
+        }
+        abc.extend([0xEE, 0xEE]);
+        abc
+    }
+
+    #[test]
+    fn a_renamed_class_frees_its_name_and_export_for_a_sprite_of_nothing() {
+        let shape = tag(DEFINE_SHAPE_3, &[2, 0, 0xAA]);
+        let sprite = tag(DEFINE_SPRITE, &[3, 0, 1, 0, 0x40, 0, 0, 0]);
+        let other = tag(DEFINE_SPRITE, &[4, 0, 1, 0, 0x40, 0, 0, 0]);
+        let exports = [&[2, 0, 3, 0][..], b"icon1\0", &[4, 0], b"other\0"].concat();
+        let classes = [&[2, 0, 3, 0][..], b"a.b.Main_Button_1\0", &[4, 0], b"a.b.Other\0"].concat();
+        let abc = abc_with(&[b"a.b", b"Main_Button_1", b"Main_Button_12"]);
+        let do_abc = [&[1, 0, 0, 0][..], b"frame\0", &abc].concat();
+        let original = movie(&[
+            shape.clone(),
+            sprite.clone(),
+            other.clone(),
+            tag(EXPORT_ASSETS, &exports),
+            long_tag(DO_ABC, &do_abc),
+            tag(DO_ABC_1, &abc),
+            tag(SYMBOL_CLASS, &classes),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&original).unwrap();
+        let renames = [(b"a.b.Main_Button_1".to_vec(), b"a.b.Main_Before_1".to_vec())];
+
+        let renamed = parsed.with_classes_renamed(&renames, b".old").unwrap();
+
+        let abc = abc_with(&[b"a.b", b"Main_Before_1", b"Main_Button_12"]);
+        let expected = movie(&[
+            shape,
+            sprite,
+            other,
+            tag(EXPORT_ASSETS, &[&[2, 0, 3, 0][..], b"icon1.old\0", &[4, 0], b"other\0"].concat()),
+            // Rewritten with a short header: its body is under 63 bytes.
+            tag(DO_ABC, &[&[1, 0, 0, 0][..], b"frame\0", &abc].concat()),
+            tag(DO_ABC_1, &abc),
+            tag(SYMBOL_CLASS, &[&[2, 0, 3, 0][..], b"a.b.Main_Before_1\0", &[4, 0], b"a.b.Other\0"].concat()),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        assert_eq!(renamed.movie, expected);
+        assert_eq!(renamed.found, [(b"a.b.Main_Button_1".to_vec(), vec![b"icon1".to_vec()])]);
+
+        // The old class and export name go to a new sprite that places nothing.
+        let parsed = Movie::parse(&renamed.movie).unwrap();
+        let symbol = EmptySymbol { class: b"a.b.Main_Button_1".to_vec(), exports: vec![b"icon1".to_vec()] };
+        let out = parsed.with_sprite_copies_and_symbols(&[], &[symbol], &[0xAB]).unwrap();
+        let out = Movie::parse(&out).unwrap();
+        assert!(out.classes().unwrap().contains(&(5, &b"a.b.Main_Button_1"[..])));
+        assert!(out.classes().unwrap().contains(&(3, &b"a.b.Main_Before_1"[..])));
+        let new = out.sprites().unwrap().into_iter().find(|sprite| sprite.id == 5).unwrap();
+        assert!(new.placements.is_empty());
+        let exported: Vec<_> = out.bodies(EXPORT_ASSETS).collect();
+        assert_eq!(exported.last().unwrap(), &[&[1, 0, 5, 0][..], b"icon1\0"].concat().as_slice());
+    }
+
+    #[test]
+    fn a_rename_of_another_length_or_package_or_a_cut_pool_is_refused() {
+        let classes = [&[1, 0, 3, 0][..], b"a.b.C1\0"].concat();
+        let bytes = movie(&[tag(DO_ABC_1, &[0x10, 0, 0x2E, 0, 0, 0, 0, 5, 9]), tag(SYMBOL_CLASS, &classes), tag(END, &[])]);
+        let parsed = Movie::parse(&bytes).unwrap();
+        for (old, new) in [(&b"a.b.C1"[..], &b"a.b.C12"[..]), (b"a.b.C1", b"a.x.C1"), (b"a.b.C1", b"a.b.C1"), (b"C1", b"C2")] {
+            assert!(parsed.with_classes_renamed(&[(old.to_vec(), new.to_vec())], b"").is_none());
+        }
+        // A string longer than what is left.
+        assert!(parsed.with_classes_renamed(&[(b"a.b.C1".to_vec(), b"a.b.C2".to_vec())], b"").is_none());
+    }
+
     #[test]
     fn incomplete_dictionary_entries_cannot_supply_fresh_ids() {
         for broken in [
@@ -1338,8 +1626,40 @@ mod tests {
         let ring = shape(2, [0; 4], &[hole, outer]).unwrap();
 
         // Bounds of 6-bit fields take 4 bytes, of 7-bit fields 5.
-        assert_eq!(record_flags(&triangle, 4), [0b00011]);
-        assert_eq!(record_flags(&ring, 5), [0b00011, 0b00001]);
+        assert_eq!(fill_changes(&triangle, 4, &[[0; 4]]), [Some(1)]);
+        assert_eq!(fill_changes(&ring, 5, &[[0; 4]]), [Some(1), None]);
+    }
+
+    #[test]
+    fn solid_fills_change_at_group_boundaries_and_keep_empty_slots() {
+        let ring = [
+            lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 20), point(0, 0)]),
+            lines(point(5, 5), &[point(5, 15), point(15, 15), point(15, 5), point(5, 5)]),
+        ];
+        let second = [lines(point(24, 0), &[point(32, 0), point(24, 8), point(24, 0)])];
+        let third = [lines(point(36, 0), &[point(44, 0), point(36, 8), point(36, 0)])];
+        let [a, b, c] = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+        // The second and third groups widen the bounds to seven bits per coordinate.
+        let two = shape_fills(7, &[(a, &ring), (b, &second)]).unwrap();
+        assert_eq!(fill_changes(&two, 5, &[a, b]), [Some(1), None, Some(2)]);
+        let three = shape_fills(7, &[(a, &ring), (b, &second), (c, &third)]).unwrap();
+        assert_eq!(fill_changes(&three, 5, &[a, b, c]), [Some(1), None, Some(2), Some(3)]);
+        let gap = shape_fills(7, &[(a, &ring), (b, &[]), (c, &third)]).unwrap();
+        assert_eq!(fill_changes(&gap, 5, &[a, b, c]), [Some(1), None, Some(3)]);
+    }
+
+    #[test]
+    fn invalid_fill_counts_and_bad_later_contours_are_refused() {
+        assert_eq!(shape_fills(1, &[]), None);
+        assert_eq!(shape_fills(1, &[([0; 4], &[][..]); 4]), None);
+        let good = [lines(point(0, 0), &[point(4, 0), point(0, 4), point(0, 0)])];
+        for bad in [
+            lines(point(0, 0), &[point(1, 0)]),
+            lines(point(1 << 30, 0), &[point(1 << 30, 0)]),
+            lines(point(0, 0), &[point(1 << 16, 0), point(0, 0)]),
+        ] {
+            assert_eq!(shape_fills(1, &[([0; 4], &good), ([1; 4], &[bad])]), None);
+        }
     }
 
     #[test]

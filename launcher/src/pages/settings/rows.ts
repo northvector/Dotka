@@ -1,6 +1,6 @@
 import { experimentalOverrides } from '../../graphics-presets'
 import { renderPins } from '../../runner-settings'
-import { advancedGroup, advancedGroups, gameTabPathKeys, hdrSliderFields, icons } from '../../controls'
+import { advancedGroup, advancedGroups, controllerGroups, gameTabPathKeys, hdrSliderFields, icons, padActionOf, remapFieldsOf } from '../../controls'
 import { renderSubviewLink } from './links'
 import { groups } from './sections'
 import { settingValue, unlockerRelevant } from '../../render'
@@ -13,6 +13,7 @@ import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
+import { renderRemapNote, renderRemapRow } from '../remap'
 import { renderLauncherRows } from '../settings-launcher-rows'
 import { renderPresetRow, consoleField, renderConsoleProfileControl } from './presets'
 import type { Section } from './sections'
@@ -103,10 +104,15 @@ function fields(keys: string[], filtering = false): string {
       if (key === 'panel_scale' && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
+    if (key.startsWith('pad:')) {
+      const action = padActionOf(key)
+      return action && state.definitions.has(remapFieldsOf(action.set ?? 'foot')[0]) ? renderRemapRow(key) : ''
+    }
     switch (key) {
       case 'preset': return renderPresetRow()
       case 'console': return renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
       case 'experimental': return renderSubviewLink('experimental')
+      case 'buttons': return renderSubviewLink('buttons')
       case 'shaderReplace': return renderPathSettingRow('shaderReplace')
       case 'driverProfile': return state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
@@ -131,9 +137,14 @@ function group(label: string, contents: string): string {
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'controls':
-      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
+      return renderKeybindsTab(false) + groups.controls!.slice(3).map(([label, keys]) => group(label, fields(keys, filtering))).join('')
     case 'keybinds':
       return renderKeybindsTab()
+    case 'buttons':
+      return controllerGroups.map(({ label, keys, note }, at) =>
+        group(label, (at === 0 && !filtering ? renderRemapNote() : '') +
+          (note && !filtering ? `<div class="remap-note"><p class="setting-desc">${tx(note)}</p></div>` : '') +
+          fields(keys, filtering))).join('')
     case 'launcher':
       return renderAppearanceSection() +
         group('Behavior', fields(['autoMinimize', 'autoRuntimes']) + renderLauncherRows() + renderSubviewLink('version')) +

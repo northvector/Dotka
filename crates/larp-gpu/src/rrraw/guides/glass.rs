@@ -164,6 +164,7 @@ bool glass_traced(uint2 p) {
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    RAW_GATE
     if (any(id.xy >= size)) return;
     uint2 layer = layer_in[id.xy];
     float glass_depth = asfloat(layer.y);

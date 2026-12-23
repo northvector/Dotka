@@ -83,7 +83,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "console": "series-s", "resolution": "default", "skipIntro": true,
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "ultimateEdition": false, "viceCityPack": false,
-            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
+            "dlssPreset": "default", "rrPreset": "auto", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
             "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
@@ -92,7 +92,8 @@ fn empty_config_has_the_windows_wire_defaults() {
             "gpuCrashAuto": true,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
-            "useMfgUnlocker": true, "mfgUnlocker": ""
+            "useMfgUnlocker": true, "mfgUnlocker": "",
+            "gameDisplay": "last", "gameDisplayName": ""
         }
     }"#,
     )

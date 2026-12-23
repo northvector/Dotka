@@ -345,9 +345,7 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
     let look = |host: &Host| {
         super::fail_if_removed(host, own, || {
             format!("host GPU device removed while waiting for {what}")
-        });
-        // SAFETY: plain queries of our fences.
-        host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
+        })
     };
     while !signalled(event, slice, what) {
         let Some(host) = super::host() else { continue };

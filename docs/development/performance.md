@@ -30,7 +30,7 @@ Restart between comparisons and vary one environment variable at a time. Use a f
 | Runtime control | Default | Comparison |
 |---|---|---|
 | `LARP_RESET_TARGET_VIEWS` | On | Set to `0` to disable standalone target cleanup and the late heap recheck. Change render scale and back eight times. Check cleared and deferred slots, `drain_ms`, `walk_ms` and whether Textures and AliasPool return to their original range within 30 seconds. After eight drains without a clear, retries should stop until a new reset batch arrives. |
-| `LARP_RESIDENCY_ALIAS_POOL` | On | Set to `0` to leave priority to the driver. Active shared heaps request high priority and retired heaps request normal. With a known budget, committed writable textures including depth and stencil twins request high priority when heap sharing is off. Sharing follows the first usable budget (off at 10 GiB or more) unless overridden by `LARP_ALIAS_SHARE`. Compare 25 minutes of streaming, menu return and GPU wait at matching draw counts. |
+| `LARP_RESIDENCY_ALIAS_POOL` | On except for committed targets on NVIDIA under Wine/Proton | Active shared heaps request high priority and retired heaps request normal, including on NVIDIA under Wine/Proton. With a known budget and sharing off, committed writable textures (including depth and stencil twins) request high priority except on NVIDIA under Wine/Proton, where the driver chooses. Set `0` or `off` to leave both paths to the driver, or `1` to enable both. Sharing follows the first usable budget (off at 10 GiB or more) unless overridden by `LARP_ALIAS_SHARE`. Compare 25 minutes of streaming, menu return and GPU wait at matching draw counts. |
 
 ## Visual regression checks
 

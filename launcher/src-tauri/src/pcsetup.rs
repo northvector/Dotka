@@ -603,6 +603,40 @@ pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Optio
     })
 }
 
+/// Advisory memory-channel check from SMBIOS locators. Returns `None` when the
+/// locators do not identify a channel, so an unknown layout never warns.
+#[cfg(any(windows, test))]
+pub(crate) fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> Option<Check> {
+    use crate::memory::ChannelLayout;
+
+    let title = "Memory channels";
+    match crate::memory::layout(modules) {
+        ChannelLayout::Unknown => None,
+        ChannelLayout::Single => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Info,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        )),
+        ChannelLayout::SameChannel(channel) => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Warn,
+            format!(
+                "Firmware reports {} modules on channel {}. Check the motherboard manual for dual-channel slot placement.",
+                modules.len(),
+                channel,
+            ),
+        )),
+        ChannelLayout::Multi { modules: count, channels } => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Ok,
+            format!("Memory channels: {count} modules in {channels} channels."),
+        )),
+    }
+}
+
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     (
@@ -1290,6 +1324,71 @@ mod shared_tests {
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn memory_channel_check_is_advisory_and_only_warns_on_same_channel() {
+        let module = |locator: &str, bank: &str| crate::memory::MemoryModule {
+            locator: locator.into(),
+            bank: bank.into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 3200,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        };
+        assert!(check_memory_channels(&[]).is_none());
+        assert!(check_memory_channels(&[module("DIMM 0", "BANK 0")]).is_none());
+        let mut soldered = module("DIMM 0", "P0 CHANNEL A");
+        soldered.form_factor = 0x0b;
+        assert!(check_memory_channels(&[soldered]).is_none());
+        let intel = module("Controller0-ChannelA-DIMM1", "");
+        let other = module("Controller1-ChannelA-DIMM1", "");
+        assert_eq!(check_memory_channels(&[intel.clone(), other]).unwrap().status, Status::Ok);
+        assert!(check_memory_channels(&[intel, module("ChannelA-DIMM0", "")]).is_none());
+        assert!(check_memory_channels(&[
+            module("DIMM 0", "BANK 0"),
+            module("DIMM 1", "BANK 0"),
+        ])
+        .is_none());
+
+        let single = check_memory_channels(&[module("DIMM 0", "P0 CHANNEL A")]).unwrap();
+        assert_eq!(single.id, "memory_channels");
+        assert_eq!(single.title, "Memory channels");
+        assert_eq!(single.status, Status::Info);
+        assert_eq!(
+            single.detail,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        );
+
+        let same = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(same.status, Status::Warn);
+        assert_eq!(
+            same.detail,
+            "Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.",
+        );
+
+        let dual = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(dual.status, Status::Ok);
+        assert_eq!(dual.detail, "Memory channels: 2 modules in 2 channels.");
+
+        let four = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+            module("DIMM_B2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(four.status, Status::Ok);
+        assert_eq!(four.detail, "Memory channels: 4 modules in 2 channels.");
     }
 
     #[test]

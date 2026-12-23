@@ -36,6 +36,7 @@ pub(crate) fn vram_settings((w, h): (u32, u32)) -> Option<Settings> {
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
     s.dlss_preset = std::env::var("LARP_DLSS_PRESET").unwrap_or_else(|_| "default".into());
+    s.rr_preset = std::env::var("LARP_RR_PRESET").unwrap_or(s.rr_preset);
     s.dlss_int8 = std::env::var("LARP_DLSS_INT8").unwrap_or_else(|_| "off".into());
     s.card_budget = ASKED.load(Relaxed) >> 20;
     s.stream_budget = crate::pager::requested_budget_mb();

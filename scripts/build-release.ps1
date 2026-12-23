@@ -13,6 +13,10 @@ Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target
 The launcher is built into <TargetDir>\launcher.
 .PARAMETER PgoProfdata
 Merged LLVM profile for vodka.exe only. The runtime toolchain needs llvm-tools to verify it.
+If present, <profile>.meta.json must match rustc and the larp package version.
+The linked vodka.pdb must share core crate symbols with the profile.
+.PARAMETER AllowSlowToolchain
+Allow rustc 1.98.x for PGO despite the LLVM 22 stall. All compatibility checks still apply.
 .PARAMETER Toolchain
 Optional rustup toolchain for vodka.exe only (for example, stable).
 .PARAMETER SkipBuild
@@ -50,6 +54,7 @@ param(
     [string]$BuildId,
     [switch]$AllowDirty,
     [string]$PgoProfdata,
+    [switch]$AllowSlowToolchain,
     [string]$Toolchain,
     [switch]$SkipManifestCheck,
     [switch]$Help
@@ -78,11 +83,44 @@ function Find-LlvmProfdata([string]$Sysroot) {
     }
 }
 
-function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) {
+# Read only the requested [package] or [[package]] table, never a dependency's version.
+function Get-PackageVersion([string]$Path, [string]$Name) {
+    $namePattern = '(?m)^name\s*=\s*"' + [regex]::Escape($Name) + '"\s*$'
+    $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
+        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch $namePattern })
+    if ($packages.Count -ne 1 -or $packages[0] -cnotmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
+        throw "Expected one $Name package with a version in '$Path'."
+    }
+    $Matches[1]
+}
+
+function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain, [switch]$AllowSlowToolchain) {
     $selector = @(if ($Toolchain) { "+$Toolchain" })
     # Match Cargo's working directory so rustup sees the checkout's override.
     Push-Location -LiteralPath $repo
     try {
+        $version = & rustc @selector --version
+        if ($LASTEXITCODE -ne 0 -or $version -isnot [string] -or $version -notmatch '^rustc \d+\.') {
+            throw 'Could not determine the runtime rustc version.'
+        }
+        if (-not $AllowSlowToolchain -and $version -match '\b1\.98\.') {
+            throw "$version (LLVM 22) can stall on Fat-LTO + PGO. Cross-toolchain profiles can silently mismatch crate hashes. Retrain and build with -Toolchain stable, or explicitly pass -AllowSlowToolchain."
+        }
+
+        # llvm-profdata show can accept a profile whose Rust crate hashes do not match.
+        $metaPath = "$ProfilePath.meta.json"
+        $hasMetadata = Test-Path -LiteralPath $metaPath
+        if ($hasMetadata) {
+            $meta = Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($meta.rustcVersion -isnot [string] -or $meta.rustcVersion -cne $version) {
+                throw "PGO toolchain mismatch in '$metaPath': trained with '$($meta.rustcVersion)', building with '$version'. Retrain with the same compiler."
+            }
+            $larpVersion = Get-PackageVersion (Join-Path $repo 'apps\larp\Cargo.toml') 'larp'
+            if ($meta.larpVersion -isnot [string] -or $meta.larpVersion -cne $larpVersion) {
+                throw "PGO version mismatch in '$metaPath': trained for '$($meta.larpVersion)', building larp '$larpVersion'. Retrain after the version bump."
+            }
+        }
+
         $sysroot = & rustc @selector --print sysroot
         if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'Could not determine the runtime rustc sysroot.' }
         $effective = if ($Toolchain) { $Toolchain } else { Split-Path -Leaf $sysroot }
@@ -96,6 +134,9 @@ function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) 
         $global:LASTEXITCODE = $null
         $output = & $llvmProfdata show $ProfilePath 2>&1
         if ($LASTEXITCODE -eq 0) {
+            if (-not $hasMetadata) {
+                Write-Warning "Missing '$metaPath'. Cannot verify the training compiler or larp version. Crate hashes can match across releases."
+            }
             $count = if (($output -join "`n") -match '(?m)^Total functions:\s*(\d+)') {
                 ' ({0:N0} functions)' -f [long]$Matches[1]
             }
@@ -103,7 +144,6 @@ function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) 
             return
         }
 
-        $version = & rustc @selector --version
         $message = "Cannot use -PgoProfdata with $effective ($version).`n$($output -join "`n")"
         if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) { throw $message }
         # Verbose listing includes sysroots, even for toolchains without llvm-tools.
@@ -127,6 +167,32 @@ function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) 
     }
 }
 
+function Get-PgoCrateSymbols([string]$Path) {
+    $symbols = @{}
+    # Rust v0 symbols encode the case-sensitive disambiguator and length-prefixed crate name.
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
+    foreach ($crate in 'larp_hle', 'larp_loader') {
+        $symbols[$crate] = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $pattern = 'Cs[A-Za-z0-9]{8,16}_' + $crate.Length + $crate
+        for ($m = [regex]::Match($text, $pattern); $m.Success; $m = $m.NextMatch()) {
+            [void]$symbols[$crate].Add($m.Value)
+        }
+    }
+    $symbols
+}
+
+function Assert-PgoSymbolMatch([string]$ProfilePath, [string]$PdbPath) {
+    if (-not [IO.File]::Exists($PdbPath)) { throw "Cannot verify PGO symbols: missing '$PdbPath'." }
+    $profileSymbols = Get-PgoCrateSymbols $ProfilePath
+    $linkedSymbols = Get-PgoCrateSymbols $PdbPath
+    foreach ($crate in $profileSymbols.Keys) {
+        if (-not $profileSymbols[$crate].Overlaps($linkedSymbols[$crate])) {
+            throw "PGO symbol mismatch for $crate between '$ProfilePath' and '$PdbPath'. Retrain with the same toolchain and package version."
+        }
+    }
+    Write-Host 'Verified PGO symbol overlap for larp_hle and larp_loader in vodka.pdb.'
+}
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
     $profileArgument = $PgoProfdata
@@ -134,7 +200,8 @@ if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
     if (-not [IO.File]::Exists($profilePath)) {
         throw "Missing -PgoProfdata file '$PgoProfdata'."
     }
-    Assert-PgoProfdataCompatible -ProfilePath $profilePath -Toolchain $Toolchain
+    $profileHash = (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Assert-PgoProfdataCompatible -ProfilePath $profilePath -Toolchain $Toolchain -AllowSlowToolchain:$AllowSlowToolchain
     $PgoProfdata = $profilePath.Replace('\', '/')
 }
 
@@ -210,16 +277,6 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
-# Read only the launcher's [package] or [[package]] table, never a dependency's version.
-function Get-LauncherVersion([string]$Path) {
-    $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
-        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch '(?m)^name\s*=\s*"larp-launcher"\s*$' })
-    if ($packages.Count -ne 1 -or $packages[0] -cnotmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
-        throw "Expected one larp-launcher package with a version in '$Path'."
-    }
-    $Matches[1]
-}
-
 # Runs a native command in a folder with extra environment variables, restoring them after.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
@@ -266,12 +323,12 @@ if (-not $AllowDirty) {
 # One version everywhere: the launcher reads its own to offer updates.
 # Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
 # CHANGELOG.md may already carry the base X.Y.Z section header).
-$version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
+$version = Get-PackageVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml') 'larp-launcher'
 $baseVersion = ($version -split '-', 2)[0]
 $changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
-    'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
+    'launcher/src-tauri/Cargo.lock' = Get-PackageVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock') 'larp-launcher'
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
 }
@@ -339,7 +396,13 @@ if ($SkipBuild) {
 
     # Probe from the same folder and with the same non-interactive environment
     # as install/build. A pnpm shim on PATH can itself be backed by Corepack.
-    $uiEnv = @{ COREPACK_ENABLE_AUTO_PIN = '0'; COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'; CI = 'true' }
+    $uiEnv = @{
+        COREPACK_ENABLE_AUTO_PIN = '0'
+        COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
+        CI = 'true'
+        npm_config_update_notifier = 'false'
+        PNPM_UPDATE_NOTIFIER = 'false'
+    }
     $pnpm = $null
     foreach ($name in 'pnpm', 'corepack') {
         $runner = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -382,11 +445,14 @@ if ($SkipBuild) {
     if ($Toolchain) { $inputs.toolchain = $Toolchain }
     if ($PgoProfdata) {
         $inputs.pgoProfdata = $profileArgument
-        $inputs.pgoProfdataSha256 = (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $inputs.pgoProfdataSha256 = $profileHash
     }
     Invoke-Build $repo $runtimeEnv { cargo @selector build --release --locked -p larp --target $targetTriple }
-    if ($PgoProfdata -and (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash -ne $inputs.pgoProfdataSha256) {
-        throw 'PGO profile changed during the runtime build.'
+    if ($PgoProfdata) {
+        if ((Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash -ne $inputs.pgoProfdataSha256) {
+            throw 'PGO profile changed during the runtime build.'
+        }
+        Assert-PgoSymbolMatch -ProfilePath $profilePath -PdbPath (Join-Path $TargetDir "$targetTriple\release\vodka.pdb")
     }
     if ($Toolchain -or $PgoProfdata) {
         Write-Host "Runtime build inputs: $($inputs | ConvertTo-Json -Compress)"

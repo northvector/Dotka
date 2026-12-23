@@ -26,6 +26,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
+import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
 import { frameGenProvider, launchHook, providers, radeonDlss, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
@@ -46,6 +47,7 @@ const TITLE_CASE: Values = {
   xemfg: 'XeSS MFG (experimental)',
   rcas: 'RCAS',
   cas: 'CAS',
+  usb: 'USB',
   nis: 'NIS',
   off: 'Off',
   on: 'On',
@@ -211,7 +213,7 @@ function isTitleModified(key: string): boolean {
   // These switches save an explicit Off at their default position.
   if (saved === 'off' && ['first_person', 'ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp'].includes(key)) return false
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
-  return saved !== 'default' && !same?.includes(saved)
+  return saved !== 'default' && !isAutoDefault(state.definitions.get(key), saved) && !same?.includes(saved)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -318,7 +320,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'ultrawide' && state.config.launch.resolution !== 'default') {
     return { disabled: true, offHint: t('An explicit resolution sets aspect and UI itself.') }
   }
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
+  // Each trigger's own strength and Always on stiffness.
+  const ownTriggers = ['controller_trigger_aim', 'controller_trigger_shoot', 'controller_trigger_brake', 'controller_trigger_gas', 'controller_trigger_stiffness']
+  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'controller_trigger_strength', ...ownTriggers, 'controller_light_bar', 'controller_light_bar_color', 'controller_light_bar_jason', 'controller_light_bar_lucia', 'controller_wanted_stars'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
   // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
@@ -329,6 +333,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
+  }
+  if (!state.config.launch.dsTriggers && ownTriggers.includes(key)) {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('Adaptive triggers')) }
   }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -369,11 +376,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
-    const shared = ['dlssPreset', 'ray_reconstruction', 'raw_reflections'].includes(key)
+  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+    const shared = ['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections'].includes(key)
     if (shared && radeonDlss(state.hardware)) {
       if (activeProviders().upscaler !== 'dlss') return { disabled: true, offHint: t('Turn on {0} first.', 'DLSS') }
-      return key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on'
+      const rr = settingValue('ray_reconstruction') === 'on'
+      if (key === 'dlssPreset' && rr) {
+        return { disabled: true, offHint: t('Ray Reconstruction uses its own preset. Your SR choice is saved.') }
+      }
+      return ['rrPreset', 'raw_reflections'].includes(key) && !rr
         ? { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
         : { disabled: false }
     }
@@ -386,9 +397,16 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (['dlssPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
+  if (['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
+    }
+    const rr = settingValue('ray_reconstruction') === 'on'
+    if (key === 'dlssPreset' && rr) {
+      return { disabled: true, offHint: t('Ray Reconstruction uses its own preset. Your SR choice is saved.') }
+    }
+    if (key === 'rrPreset' && !rr) {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
     }
   }
   if (key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on') {
@@ -418,6 +436,19 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
   }
   return { disabled: false }
+}
+
+// Where Auto is one of a controller setting's own choices, it is also its default.
+function isAutoDefault(def: Definition | undefined, value: string): boolean {
+  return value === 'auto' && def?.defaultDetail === 'auto' && def.key.startsWith('controller_')
+}
+
+/** What a setting nobody changed says: Auto, or for the controller's own Default. */
+function defaultChoiceLabel(def: Definition): string {
+  if (!def.defaultDetail || isAutoDefault(def, def.defaultDetail)) return t('Auto')
+  if (def.defaultDetail === 'match trigger strength') return t('Match trigger strength')
+  if (def.key === 'controller_speaker') return t('Default ({0})', t('Controller only'))
+  return t(def.key.startsWith('controller_') ? 'Default ({0})' : 'Auto ({0})', formatChoiceLabel(def.defaultDetail))
 }
 
 function formatChoiceLabel(value: string): string {
@@ -584,6 +615,7 @@ function nativeAvailable(): boolean {
 // the effective fallback without silently overwriting the player's INI.
 function displayChoice(key: string): string {
   const value = settingValue(key)
+  if (isAutoDefault(state.definitions.get(key), value)) return 'default'
   return key === 'upscaler_mode' && value === 'native' && !nativeAvailable() ? 'quality' : value
 }
 
@@ -614,7 +646,10 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 }
 
 function renderTitleSettingRow(def: Definition): string {
-  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution : undefined
+  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution
+    // As F10 has them.
+    : def.key === 'controller_speaker' ? { label: def.label, choices: { on: 'Controller only', both: 'Controller and main output' } as Values }
+    : undefined
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)
@@ -656,10 +691,11 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = def.defaultDetail ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail)) : t('Auto')
+    const defaultLabel = defaultChoiceLabel(def)
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
+      ...def.choices.filter(choice => !isAutoDefault(def, choice))
+        .map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -761,10 +797,12 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
+    const options = field.key === 'gameDisplay' ? gameDisplayOptions()
+      : field.choices.map(([v, l]) => [v, launchChoiceLabel(l)])
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(launchChoiceLabel(l))}</option>`).join('')}
+          ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -855,6 +893,8 @@ function renderPathSettingRow(key: keyof Paths): string {
 
 function renderFieldByKey(key: string): string {
   if (key === 'aspectRatio') return renderAspectRatioRow()
+  // The Linux launcher cannot list displays.
+  if (key === 'gameDisplay' && state.config.linux) return ''
   const def = state.definitions.get(key)
   if (def) return renderTitleSettingRow(def)
   const lf = launchFields.find(f => f.key === key)

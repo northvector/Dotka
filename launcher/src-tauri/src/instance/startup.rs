@@ -38,6 +38,7 @@ pub(super) fn busy_message(tag: &str) -> &'static str {
         "pt" => "A sessão do VODKA está em uso. Feche o jogo e os outros inicializadores e tente novamente. Se já estiverem fechados, reinicie o computador.",
         "ru" => "Сеанс VODKA занят. Закройте игру и другие окна запуска и повторите попытку. Если всё уже закрыто, перезагрузите компьютер.",
         "tr" => "VODKA oturumu kullanımda. Oyunu ve diğer başlatıcıları kapatıp tekrar deneyin. Zaten kapalıysa bilgisayarı yeniden başlatın.",
+        "vi" => "Phiên VODKA đang được sử dụng. Hãy đóng game và các trình khởi chạy khác rồi thử lại. Nếu đã đóng hết, hãy khởi động lại PC.",
         "zh" if locale.split('-').any(|part| matches!(part, "hant" | "tw" | "hk" | "mo")) =>
             "VODKA 工作階段正在使用中。請關閉遊戲和其他啟動器後再試一次。若已關閉，請重新啟動電腦。",
         "zh" => "VODKA 会话正在使用中。请关闭游戏和其他启动器后重试。如果已经关闭，请重启电脑。",
@@ -63,4 +64,6 @@ fn session_wait_only_retries_contention_and_stops_at_two_seconds() {
     assert!(wait_for_session(|| anyhow::bail!("permission"), || Duration::ZERO, |_| panic!()).is_err());
     assert_eq!(busy_message("zh_Hant_HK"), busy_message("zh-TW"));
     assert_ne!(busy_message("zh-TW"), busy_message("zh-CN"));
+    assert_eq!(busy_message("vi_VN"), busy_message("vi"));
+    assert_ne!(busy_message("vi"), busy_message("en"));
 }

@@ -3527,7 +3527,11 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 /// Aggregate CPU residency fence waits, charged to the frame where each completes.
 pub(crate) const HITCH_RESIDENCY: usize = 10;
 pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 11;
-static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) const HITCH_FG_LOCK: usize = 12;
+pub(crate) const HITCH_FG_SUBMIT: usize = 13;
+pub(crate) const HITCH_FG_PRESENT: usize = 14;
+const HITCH_SLOTS: usize = HITCH_FG_PRESENT + 1;
+static HITCH_US: [AtomicU64; HITCH_SLOTS] = [const { AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITCH_CARD_COPIES_PREV: AtomicU64 = AtomicU64::new(0);
 static HITCH_CARD_BARRIERS_PREV: AtomicU64 = AtomicU64::new(0);
@@ -3552,6 +3556,17 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+#[inline]
+pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
+    if hitch_threshold_us() == 0 {
+        return work();
+    }
+    let start = std::time::Instant::now();
+    let result = work();
+    note_hitch_us(slot, start.elapsed().as_micros() as u64);
+    result
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -3610,15 +3625,79 @@ fn stall_removal_text(s: u64, frame: u64) -> String {
     )
 }
 
-/// Ends the run with `text` if the device is removed, with the lists of the
+/// MAX proves removal even if the driver never returns a more specific reason.
+enum Removal {
+    Fence,
+    Driver(windows::core::Error),
+}
+
+fn check_removal(completed: [u64; 2], query: impl FnOnce() -> windows::core::Result<()>) -> Option<Removal> {
+    if completed.contains(&u64::MAX) {
+        Some(Removal::Fence)
+    } else {
+        // Some runtimes leave fences at their last good value after removal.
+        query().err().map(Removal::Driver)
+    }
+}
+
+fn removal_check(host: &Host) -> ([u64; 2], Option<Removal>) {
+    // SAFETY: plain queries on the published fences and device.
+    let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let removed = check_removal(completed, || unsafe { host.device.GetDeviceRemovedReason() });
+    (completed, removed)
+}
+
+/// Save CPU-side evidence before any more driver calls. Keep the full DRED
+/// report's budget intact if the driver does return.
+#[cold]
+fn save_failure_pipelines(claim: &mut ending::Claim, pipelines: impl Iterator<Item = Option<Names>>) {
+    use std::fmt::Write;
+    const LIMIT: usize = 12 << 10;
+    let mut report = claim.saved.clone();
+    for (i, names) in pipelines.take(LISTS_NAMED).enumerate() {
+        let _ = write!(report, "; list {i} pipelines {}", describe_pipelines(names.as_ref()));
+        if report.len() > LIMIT {
+            report.truncate(char_floor(&report, LIMIT));
+            report.push_str(" (cut)");
+            break;
+        }
+    }
+    if report != claim.saved {
+        save_failure(&report);
+        claim.saved = report;
+    }
+}
+
+#[cold]
+fn saved_reason(
+    claim: &mut ending::Claim, removed: Removal, pipelines: impl Iterator<Item = Option<Names>>,
+    query: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    save_failure_pipelines(claim, pipelines);
+    match removed {
+        Removal::Driver(reason) => reason,
+        Removal::Fence => query().err().unwrap_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED)),
+    }
+}
+
+#[cold]
+fn report_removal(host: &Host, claim: &mut ending::Claim, removed: Removal, runs: &[&HostList]) -> windows::core::Error {
+    saved_reason(claim, removed, runs.iter().map(|run| run.record.try_pipelines()), || {
+        // SAFETY: a plain query, now bounded by the failure deadline.
+        unsafe { host.device.GetDeviceRemovedReason() }
+    })
+}
+
+/// Ends the run with the supplied text if the device is removed, with the lists of the
 /// flights in the line and `own`, those of a submission the caller waits
 /// for, so that the report names what the card stood in.
-fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) {
-    // SAFETY: a plain query.
-    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) -> [u64; 2] {
+    let (completed, removed) = removal_check(host);
+    if let Some(reason) = removed {
         let text = text();
         fail_in_flight(ending::claim(&text), host, text, Some(reason), own);
     }
+    completed
 }
 
 /// Ends the run on a failure found by a thread that waits: the flights are
@@ -3626,12 +3705,13 @@ fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String
 /// `reason` the card did not finish in time ([`Failure::stuck`]).
 #[cold]
 fn fail_in_flight(
-    claim: ending::Claim, host: &Host, text: String, reason: Option<windows::core::Error>, own: &[&HostList],
+    mut claim: ending::Claim, host: &Host, text: String, reason: Option<Removal>, own: &[&HostList],
 ) -> ! {
     let items = take_line();
     let flights = items.as_deref().map(flights_of).unwrap_or_default();
     let mut runs = own.to_vec();
     runs.extend(flight_runs(&flights));
+    let reason = reason.map(|r| report_removal(host, &mut claim, r, &runs));
     let stuck = reason.is_none();
     let line = match items {
         Some(_) => "in the line at the failure",
@@ -5708,11 +5788,8 @@ mod closing {
         }
         STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if hr < 0 {
-            let e = windows::core::HRESULT(hr);
-            fail_hr(e, format_args!(
-                "a host command list did not close ({e:?}): a command recorded into it was invalid{}",
-                last_notes(&[owner]),
-            ));
+            let hr = windows::core::HRESULT(hr);
+            fail_hr(hr, format_args!("{}", close_failure(hr, &owner.notes)));
         }
     }
 
@@ -12689,9 +12766,7 @@ fn relay_worker() {
                     drop(line);
                     let text = format!("device removed while checking relay fences ({completed:?})");
                     let claim = ending::claim(&text);
-                    // SAFETY: a plain query. MAX alone already proves removal.
-                    let status = unsafe { host.device.GetDeviceRemovedReason() };
-                    fail_in_flight(claim, host, text, removal_reason(status, DXGI_ERROR_DEVICE_REMOVED), &[]);
+                    fail_in_flight(claim, host, text, Some(Removal::Fence), &[]);
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -16272,8 +16347,7 @@ impl Host {
         {
             let flights = flights_of(&items);
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                if let (_, Some(removed)) = removal_check(self) {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -16286,7 +16360,8 @@ impl Host {
                         "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(), runs.len()
                     );
-                    let claim = ending::claim(&text);
+                    let mut claim = ending::claim(&text);
+                    let reason = report_removal(self, &mut claim, removed, &runs);
                     let flights = ("landing at the removal", flight_snapshot(&flights, 3));
                     finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), &runs) });
                 }
@@ -17870,7 +17945,9 @@ impl Host {
             let (marks, fence) = signal_result(
                 signalled,
                 |e| {
-                    claim.set(Some(ending::claim(&format!("a submission could not be followed by a signal ({e})"))));
+                    let mut failure = ending::claim(&format!("a submission could not be followed by a signal ({e})"));
+                    save_failure_pipelines(&mut failure, runs.iter().map(|run| run.record.try_pipelines()));
+                    claim.set(Some(failure));
                     // SAFETY: a plain query on the device that submitted these runs.
                     removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code())
                 },
@@ -18099,12 +18176,12 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+        if let (_, Some(removed)) = removal_check(self) {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             let text = format!("host GPU device removed after a submission of {} lists", runs.len());
-            let claim = ending::claim(&text);
+            let mut claim = ending::claim(&text);
+            let reason = report_removal(self, &mut claim, removed, runs);
             let lists = runs.iter().enumerate().map(|(n, run)| ListReport {
                 index: n, order: n,
                 pipelines: run.record.try_pipelines(),
@@ -18804,9 +18881,7 @@ impl HostList {
     fn close_inline(&self) {
         // SAFETY: this recording was never handed to the closer.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail_hr(e.code(), format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail_hr(e.code(), format_args!("{}", close_failure(e.code(), &self.notes)));
         }
         self.closed_side(LEASE_LIST);
     }
@@ -22324,6 +22399,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
@@ -22353,6 +22429,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            gate: Default::default(),
             adaptive_wait_us: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -22362,12 +22439,13 @@ impl Meter {
     }
 
     /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
-    /// the frames reach the screen, which the frame line's average does
-    /// not say. The title moves its world by the time its frame before took,
+    /// such line. For direct presents, sample at DXGI entry so driver
+    /// blocking does not move the measured frame boundary.
+    /// The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        self.gate.report();
         let mut times = std::mem::take(&mut self.intervals);
         let adaptive_wait_us = std::mem::take(&mut self.adaptive_wait_us);
         if times.len() >= 2 {
@@ -22399,8 +22477,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        let now = std::time::Instant::now();
+    fn frame(&mut self, hwnd: HWND, now: std::time::Instant) {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]
@@ -22453,6 +22530,9 @@ impl Meter {
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),
                     copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
+                    fg_lock_ms = format_args!("{:.1}", h_us[HITCH_FG_LOCK] as f64 / 1e3),
+                    fg_submit_ms = format_args!("{:.1}", h_us[HITCH_FG_SUBMIT] as f64 / 1e3),
+                    fg_present_ms = format_args!("{:.1}", h_us[HITCH_FG_PRESENT] as f64 / 1e3),
                     draws = frame_draws,
                     card_copies = frame_card_copies,
                     card_barriers = frame_card_barriers,
@@ -22511,8 +22591,8 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::list::thin_frame(now);
-        crate::overlay::perf::frame();
+        crate::list::thin_frame(std::time::Instant::now());
+        crate::overlay::perf::frame(now);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -22910,6 +22990,8 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut gate: Option<crate::frame::Gate>,
+        order: &mut Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -22951,6 +23033,9 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Guest order may end before DXGI. Keep Reflex ownership serialized
+        // by the presenter itself through every early return.
+        let _reflex = crate::reflex::present_prepare();
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
@@ -22977,6 +23062,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
@@ -23043,7 +23129,7 @@ impl Host {
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, std::time::Instant::now());
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -23203,27 +23289,36 @@ impl Host {
                 let hdr_paper_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
                 let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white });
             }
+            let entry;
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
-                if xefg {
-                    crate::xefg::before_present();
-                }
                 let (base, flags) = present_params();
                 let held = present_vblanks(p.hwnd, base, flags, xefg);
                 let sync_interval = vblanks::effective_sync(base, held);
+                // execute_own/execute have released submitted and the flight
+                // list. Drop guest order before sleeping. The presenter only
+                // protects the swap chain and its buffers, never submission.
+                let arrival = gate.filter(|_| held <= 1).and_then(|g| g.wait(order));
+                let called = std::time::Instant::now();
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
                 let hr = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    entry = std::time::Instant::now();
                     p.swap_chain.Present(sync_interval, flags)
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                if let Some(arrival) = arrival {
+                    arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);
+                }
                 if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
                     drain_flips(&p.swap_chain, held);
                 }
@@ -23234,7 +23329,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, entry);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -23369,6 +23464,7 @@ impl Host {
                 (u64::from(width) << 32) | u64::from(height),
                 Ordering::Release,
             );
+            crate::windowplace::begin(hwnd, is_borderless(hwnd));
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
@@ -23498,7 +23594,7 @@ enum WindowCandidate {
 
 /// The smallest client area a window not made by the title must have to be
 /// presented to.
-const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+pub(crate) const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
 
 fn window_candidate(hooked: bool, ex_style: u32, width: i32, height: i32) -> WindowCandidate {
     if hooked {
@@ -24328,6 +24424,58 @@ mod removal_tests {
     }
 
     #[test]
+    fn either_removed_fence_defers_the_query_and_ordinary_fences_still_probe() {
+        for completed in [[u64::MAX, 1], [1, u64::MAX], [u64::MAX; 2]] {
+            assert!(matches!(check_removal(completed, || panic!("early query")), Some(Removal::Fence)));
+        }
+        assert!(check_removal([1, 2], || Ok(())).is_none());
+        let error = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_HUNG);
+        assert!(matches!(check_removal([1, 2], || Err(error)), Some(Removal::Driver(_))));
+    }
+
+    #[test]
+    fn stuck_removal_query_keeps_pipelines_and_exits_on_deadline() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "LARP_TEST_STUCK_REMOVAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            ending::prepare_test_deadline();
+            on_failure(|line| {
+                use std::io::Write;
+                writeln!(std::io::stdout(), "saved: {line}").unwrap();
+            }, |_| panic!("unexpected normal exit"));
+            let removed = check_removal([0, u64::MAX], || panic!("early query")).unwrap();
+            let mut claim = ending::claim("relay fences");
+            let names = Names { first: vec!["test-pipeline".into()], all: 1 };
+            let _ = saved_reason(&mut claim, removed, [Some(names)].into_iter(), || {
+                use std::io::Write;
+                writeln!(std::io::stdout(), "query entered").unwrap();
+                loop { std::thread::park(); }
+            });
+            unreachable!();
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::removal_tests::stuck_removal_query_keeps_pipelines_and_exits_on_deadline"])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(8) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stuck removal report outlived the deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(DXGI_ERROR_DEVICE_REMOVED.0), "{log}");
+        let (saved, _) = log.split_once("query entered").expect("the fake query ran");
+        assert!(saved.contains("saved: relay fences; list 0 pipelines [\"test-pipeline\"]"), "{log}");
+    }
+
+    #[test]
     fn stall_removal_names_the_stall_and_the_submissions() {
         let text = stall_removal_text(20, 61700);
         assert!(text.starts_with("host GPU device removed while no frame began for 20 s (frame 61700)"), "{text}");
@@ -24418,6 +24566,25 @@ mod removal_tests {
         assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 8), "{parts:?}");
         assert_eq!(parts.concat(), whole);
         assert_eq!(pieces("", 8).count(), 0);
+    }
+
+    #[test]
+    fn a_list_that_does_not_close_names_its_last_commands() {
+        let invalid = windows::core::HRESULT(0x8007_0057_u32 as i32);
+        // Nothing noted (no device-removed data): the reason alone.
+        let notes = Mutex::default();
+        let bare = close_failure(invalid, &notes);
+        assert!(bare.starts_with("a host command list did not close ("), "{bare}");
+        assert!(bare.contains("0x80070057"), "{bare}");
+        assert!(bare.ends_with("a command recorded into it was invalid"), "{bare}");
+
+        notes.lock().unwrap().extend([("draw a".to_owned(), None), ("copy b".to_owned(), None)]);
+        let noted = format!("{bare}; list 0 of 1, of its 2: draw a; list 0 of 1, of its 2: copy b");
+        assert_eq!(close_failure(invalid, &notes), noted);
+        assert_eq!(list_notes(1, 3, &notes), "; list 1 of 3, of its 2: draw a; list 1 of 3, of its 2: copy b");
+        // The notes are never waited for while the report is written.
+        let _busy = notes.lock().unwrap();
+        assert_eq!(close_failure(invalid, &notes), format!("{bare}; list 0 notes unavailable"));
     }
 
     #[test]
@@ -24604,17 +24771,26 @@ fn tail_notes(notes: &Mutex<Vec<Note>>) -> Option<(usize, Vec<String>)> {
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
-    let mut text = String::new();
-    for (i, r) in runs.iter().enumerate() {
-        let Some((total, notes)) = tail_notes(&r.notes) else {
-            text.push_str(&format!("; list {i} notes unavailable"));
-            continue;
-        };
-        for n in notes {
-            text.push_str(&format!("; list {i} of {}, of its {total}: {n}", runs.len()));
-        }
-    }
-    text
+    runs.iter().enumerate().map(|(i, r)| list_notes(i, runs.len(), &r.notes)).collect()
+}
+
+/// The last commands list `i` of `lists` noted.
+fn list_notes(i: usize, lists: usize, notes: &Mutex<Vec<Note>>) -> String {
+    let Some((total, notes)) = tail_notes(notes) else {
+        return format!("; list {i} notes unavailable");
+    };
+    notes.iter().map(|n| format!("; list {i} of {lists}, of its {total}: {n}")).collect()
+}
+
+/// Why a list could not be sent: `Close` refused its recording. Says the
+/// last commands it noted. Without device-removed data none are kept, and
+/// the text ends after the reason.
+fn close_failure(code: windows::core::HRESULT, notes: &Mutex<Vec<Note>>) -> String {
+    let e = windows::core::Error::from_hresult(code);
+    format!(
+        "a host command list did not close ({e}): a command recorded into it was invalid{}",
+        list_notes(0, 1, notes),
+    )
 }
 
 /// The address a device-removed page fault was at, when the runtime gives
@@ -24958,13 +25134,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
-            refit_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), refit_borderless, is_borderless);
             return true;
         }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
-            switch_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), switch_borderless, self::is_borderless);
         }
         return true;
     }
@@ -24973,6 +25149,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
     if shown != 0 && hwnd as usize == shown {
+        crate::windowplace::message(HWND(hwnd), message, is_borderless);
         if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
             crate::outputrate::display_changed();
         } else if message == WM_WINDOWPOSCHANGED {
@@ -25096,7 +25273,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
+        crate::windowplace::placing(HWND(hwnd), switch_borderless, is_borderless);
     }
     true
 }
@@ -25119,6 +25296,12 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+fn is_borderless(hwnd: HWND) -> bool {
+    let windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    windowed.as_ref().is_some_and(|w| w.hwnd == hwnd.0 as usize)
+}
+
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
@@ -25504,15 +25687,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) =
+            crate::windowplace::restore_own(w, h).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VODKA"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),

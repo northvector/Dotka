@@ -213,6 +213,14 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'gameDisplay',
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+    control: 'select',
+    // The connected displays follow (gameDisplayOptions).
+    choices: [['last', 'Last used'], ['primary', 'Primary display']],
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: '',
@@ -276,10 +284,29 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS model preset',
+    label: 'DLSS SR preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
     control: 'select',
-    choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [
+      ['default', 'Auto'],
+      ['M', 'M · Transformer Gen 2'],
+      ['L', 'L · Transformer Gen 2'],
+      ['K', 'K · Transformer Gen 1'],
+      ['J', 'J · Transformer Gen 1'],
+    ],
+  },
+  {
+    key: 'rrPreset',
+    label: 'DLSS RR preset',
+    description: 'Ray Reconstruction replaces Super Resolution. Auto requests F and falls back to E on older drivers.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['F', 'F · Transformer Gen 2'],
+      ['E', 'E · Transformer Gen 1'],
+      ['D', 'D · Transformer Gen 1'],
+      ['default', 'NVIDIA default'],
+    ],
   },
   {
     key: 'dlssInt8',
@@ -401,6 +428,35 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+/** Keyboard gas ramp, in milliseconds. `0` keeps full throttle the moment W is pressed. */
+export const gasRampOptions: SegmentedOption[] = [
+  { value: '0', label: 'Off' },
+  { value: '300', label: '300 ms' },
+  { value: '500', label: '500 ms' },
+  { value: '700', label: '700 ms' },
+  { value: '1000', label: '1000 ms' },
+  { value: '1500', label: '1500 ms' },
+]
+
+/** The step the launcher and F10 mark as recommended. The default stays off. */
+export const recommendedGasRamp = '700'
+
+/** The gas ramp choices with the recommended one marked, in the player's language. */
+export function gasRampChoices(recommendedLabel: string): SegmentedOption[] {
+  return gasRampOptions.map(option =>
+    option.value === recommendedGasRamp ? { ...option, label: `${option.label} · ${recommendedLabel}` } : option)
+}
+
+/** The option closest to a saved `GasRiseMs`, so a hand-edited value still shows a selection. */
+export function nearestGasRamp(ms: number): string {
+  if (!ms) return '0'
+  let best = gasRampOptions[1]
+  for (const option of gasRampOptions.slice(2)) {
+    if (Math.abs(Number(option.value) - ms) < Math.abs(Number(best.value) - ms)) best = option
+  }
+  return best.value
+}
+
 // This changes how on-foot bindings are interpreted. It has no key capture.
 export const autoPadLayoutControl = {
   key: 'autoPadLayout',
@@ -488,6 +544,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
+  'gameDisplay',
   'hdr',
   'hdr_peak_brightness',
   'hdr_black_level',
@@ -516,6 +573,113 @@ export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_leve
 
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+
+/** What each button presses during gameplay. */
+export const remapFields: string[] = [
+  'controller_remap_cross', 'controller_remap_circle', 'controller_remap_square', 'controller_remap_triangle',
+  'controller_remap_l1', 'controller_remap_r1', 'controller_remap_l2', 'controller_remap_r2',
+  'controller_remap_l3', 'controller_remap_r3',
+  'controller_remap_up', 'controller_remap_down', 'controller_remap_left', 'controller_remap_right',
+  'controller_remap_options', 'controller_remap_touchpad_click',
+]
+
+/** Where the player is, for which buttons an action is done with: each seat
+ * the game tells apart has its own, as in F10. Swimming is on foot. */
+export type RemapSet = 'foot' | 'drive' | 'boat' | 'fly' | 'drone'
+export const remapSets: RemapSet[] = ['foot', 'drive', 'boat', 'fly', 'drone']
+
+/** The options of a set's buttons, in the order of remapFields. */
+export function remapFieldsOf(set: RemapSet): string[] {
+  return set === 'foot' ? remapFields : remapFields.map(key => key.replace('controller_remap_', `controller_remap_${set}_`))
+}
+
+/** Every set's options. */
+export const allRemapFields: string[] = remapSets.flatMap(remapFieldsOf)
+
+/** A row of the Controller tab: an action, the set it is done in (none: every
+ * set alike) and its button by default, a place in remapFields. As F10 has them. */
+export type PadAction = { label: string; about: string; set: RemapSet | null; button: number }
+
+const pad = (label: string, set: RemapSet | null, button: number, about: string): PadAction => ({ label, set, button, about })
+
+export const padActions: PadAction[] = [
+  pad('Sprint / Confirm', 'foot', 0, 'Sprint on foot, swim faster and confirm.'),
+  pad('Jump / Climb', 'foot', 2, 'Jump and climb on foot.'),
+  pad('Crouch', 'foot', 8, 'Crouch on foot.'),
+  pad('Look behind', 'foot', 9, 'Look behind on foot.'),
+  pad('Enter vehicle', 'foot', 3, 'Get into a vehicle.'),
+  pad('Interact', 'foot', 13, 'Interact, and the partner menu.'),
+  pad('D-pad left', 'foot', 12, 'The left contextual action on foot.'),
+  pad('Fire', 'foot', 7, 'Fire or attack.'),
+  pad('Aim', 'foot', 6, 'Aim.'),
+  pad('Reload / Cancel', 'foot', 1, 'Reload, cancel and melee.'),
+  pad('Weapon wheel', 'foot', 4, 'Hold it for the weapon wheel.'),
+  pad('Take cover', 'foot', 5, 'Take cover.'),
+  pad('Accelerate', 'drive', 7, 'Accelerate in a car or on a bike.'),
+  pad('Brake', 'drive', 6, 'Brake in a car or on a bike.'),
+  pad('Handbrake', 'drive', 0, 'The handbrake.'),
+  pad('Horn', 'drive', 8, 'The horn.'),
+  pad('Fire from vehicle', 'drive', 5, 'Fire from a car or a bike.'),
+  pad('Weapon wheel', 'drive', 4, 'Hold it for the weapon wheel while driving.'),
+  pad('Look behind', 'drive', 9, 'Look behind while driving.'),
+  pad('Radio', 'drive', 12, 'The radio.'),
+  pad('Headlights', 'drive', 13, 'The headlights.'),
+  pad('Exit vehicle', 'drive', 3, 'Get out of a car or off a bike.'),
+  pad('Throttle / Accelerate', 'fly', 7, 'Throttle in a plane, a helicopter or a blimp.'),
+  pad('Yaw left', 'fly', 2, 'Turn the nose left.'),
+  pad('Yaw right', 'fly', 1, 'Turn the nose right.'),
+  pad('Fire', 'fly', 5, "Fire the aircraft's weapons."),
+  pad('Landing gear', 'fly', 8, 'Raise and lower the landing gear.'),
+  pad('Exit aircraft', 'fly', 3, 'Get out of the aircraft.'),
+  pad('Drone up', 'drone', 7, 'Fly a drone up. Drones have their own buttons.'),
+  pad('Drone down', 'drone', 6, 'Fly a drone down. Drones have their own buttons.'),
+  pad('Accelerate', 'boat', 7, 'Accelerate a boat.'),
+  pad('Brake', 'boat', 6, 'Brake a boat.'),
+  pad('Boat jump', 'boat', 2, 'Jump with a boat.'),
+  pad('Horn', 'boat', 8, "The boat's horn."),
+  pad('Fire from boat', 'boat', 5, 'Fire from a boat.'),
+  pad('Look behind', 'boat', 9, 'Look behind in a boat.'),
+  pad('Exit boat', 'boat', 3, 'Get out of the boat.'),
+  pad('Swim faster', 'foot', 0, 'Swim faster. The same button as Sprint / Confirm on foot.'),
+  pad('Phone', null, 10, 'Open the phone. Up in menus. In every seat.'),
+  pad('Quick navigation', null, 11, 'Hold it for quick navigation. In every seat.'),
+  pad('Map', null, 15, 'Open the map. In every seat.'),
+  pad('Pause menu', null, 14, 'Open the pause menu. In every seat.'),
+]
+
+/** The row key of padActions' `at`. */
+export const padKey = (at: number): string => 'pad:' + at
+/** The action of a row key, if it is one. */
+export function padActionOf(key: string): PadAction | undefined {
+  return key.startsWith('pad:') ? padActions[Number(key.slice(4))] : undefined
+}
+
+const padKeys = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, at) => padKey(from + at))
+
+/** Said under the section of flying. */
+export const flyingNote = 'Aircraft bumper yaw (Controls) puts yaw on L1/R1, fire on Cross and the weapon wheel on Square.'
+
+/** Said under the section of boats and swimming. */
+export const swimmingNote = 'Swimming uses your On foot buttons. Changing one here changes it on foot too.'
+
+/** What the DualSense Edge's back buttons press: off, or a button. */
+export const edgeFields: string[] = [
+  'controller_edge_left_paddle', 'controller_edge_right_paddle', 'controller_edge_left_fn', 'controller_edge_right_fn',
+]
+
+export type SettingGroup = { label: string; keys: string[]; note?: string }
+
+/** The Controller buttons page, as F10's Controller tab: the actions in its
+ * groups and order, then the Edge's back buttons. */
+export const controllerGroups: SettingGroup[] = [
+  { label: 'On foot', keys: padKeys(0, 6) },
+  { label: 'Combat', keys: padKeys(7, 11) },
+  { label: 'Driving', keys: padKeys(12, 21) },
+  { label: 'Flying', keys: padKeys(22, 29), note: flyingNote },
+  { label: 'Boats and swimming', keys: padKeys(30, 37), note: swimmingNote },
+  { label: 'Phone and menus', keys: padKeys(38, 41) },
+  { label: 'DualSense Edge', keys: edgeFields },
+]
 
 /** Response of each controller stick (applied live). */
 export const stickFields: string[] = [
@@ -559,6 +723,8 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'ray_reconstruction',
   'raw_reflections',
+  'rrPreset',
+  'dlssPreset',
   ...neuralRenderingFields,
   'upscaler_sharpening',
   'frame_generation',
@@ -576,7 +742,6 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'rain_fix',
-  'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',

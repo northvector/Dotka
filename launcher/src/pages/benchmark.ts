@@ -44,7 +44,9 @@ const SAVED: [string, string][] = [
   ['vsync', 'VSync'],
   ['frame_pacing', 'Smooth frame pacing'],
   ['reflex', 'NVIDIA Reflex'],
-  ['dlss_preset', 'DLSS model preset'],
+  ['dlss_preset', 'DLSS SR preset'],
+  ['ray_reconstruction', 'Ray Reconstruction'],
+  ['rr_preset', 'DLSS RR preset'],
   ['hdr', 'HDR'],
 ]
 const STATUS: Record<string, string> = {
@@ -140,6 +142,7 @@ function trackName(track: string): string {
 }
 
 function displayValue(key: string, value: string): string {
+  if (key === 'rr_preset' && value === 'default') return t('NVIDIA default')
   if (key === 'profile') return { 'series-s': 'Series S', 'series-x': 'Series X' }[value] ?? value
   if (key === 'frame_rate' && value === 'unlimited') return t('Unlimited')
   return formatChoiceLabel(value)
@@ -433,7 +436,7 @@ function renderBenchmark(): string {
       <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
-    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~6.4 MB) from GitHub.')}</p>` : ''}
+    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~6.4 MB) from GTA Hub.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
     ${renderLatest()}
     ${renderHistory()}

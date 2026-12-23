@@ -2,6 +2,7 @@ import { editRunner, resolvePendingImport, runRunnerAction } from './runner-acti
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
+import { refreshDisplays } from './displays'
 import { dropdownTarget, installDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -18,6 +19,7 @@ import {
   refreshBindings,
 } from './pages/keybinds'
 import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
+import { cancelRemapCapture, resetRemapAction, startRemapCapture } from './pages/remap'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
@@ -26,7 +28,7 @@ import {
   updateQuickGraphics,
   updateShaderDrawer,
 } from './pages/play'
-import { refreshSaveSources } from './pages/saves'
+import { refreshPlaytime, refreshSaveSources } from './pages/saves'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -154,7 +156,12 @@ function wireEvents(): void {
         return
       } else if (handleBindingClick(button)) {
         return
+      } else if (button.dataset.remapCapture) {
+        startRemapCapture(button.dataset.remapCapture)
+      } else if (button.dataset.remapCancel) {
+        cancelRemapCapture()
       } else if (button.dataset.jumpSettings || button.dataset.settingsTab) {
+        state.capturingRemap = null
         selectSettingsSection((button.dataset.jumpSettings || button.dataset.settingsTab) as SettingsTab, selectTab, button.dataset.focusPath)
         if (button.hasAttribute('data-show-overrides')) {
           const pins = document.querySelector<HTMLDetailsElement>('.runner-pins')
@@ -166,6 +173,7 @@ function wireEvents(): void {
         }
       } else if (button.dataset.tab) {
         state.capturingBind = null
+        state.capturingRemap = null
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
       } else if (button.dataset.onboard) {
         await runFirstRunAction(button, pickPath, launchProcess)
@@ -208,6 +216,8 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveSegmentedSetting(key, 'default')
           refreshSettingsViewPreservingFocus()
+        } else if (kind === 'remap') {
+          resetRemapAction(key)
         } else if (key === 'console') {
           clearTrimUndo()
           applyConsoleProfile(state.boot.defaultLaunch.console)
@@ -301,9 +311,12 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (handleBindingChange(target)) {
-      if (target.dataset.kbBool === 'nativeAim') drawSettingsTabContent()
-      else syncSettingsCounts()
-      if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
+      if (target.dataset.kbBool === 'enabled' || target.dataset.kbBool === 'nativeAim') {
+        drawSettingsTabContent()
+      } else {
+        syncSettingsCounts()
+        if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
+      }
       return
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
@@ -392,6 +405,18 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      if (state.capturingRemap) {
+        if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
+        event.preventDefault()
+        event.stopPropagation()
+        // Holding the Enter that started listening does nothing. The rest wait
+        // for the controller, but Escape and the Cancel button cancel.
+        const onCancel = event.target instanceof Element && event.target.closest('[data-remap-cancel]')
+        if (event.key === 'Escape' || (onCancel && !event.repeat && (event.key === 'Enter' || event.key === ' '))) {
+          cancelRemapCapture()
+        }
         return
       }
       if (state.paletteOpen) {
@@ -492,6 +517,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     if (state.tab === 'Mods') void refreshMods()
     void refreshSettings()
+    void refreshDisplays()
   })
 
   window.setInterval(() => {
@@ -581,6 +607,7 @@ async function main(): Promise<void> {
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
+    listen('playtime-changed', () => { void refreshPlaytime() }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
       for (const line of payload) ingestLogMetrics(line)
       appendLogs(payload, formatTimestamp())
@@ -637,6 +664,7 @@ async function main(): Promise<void> {
 async function detectHardware(): Promise<void> {
   try {
     state.hardware = await invoke<Hardware>('hardware_info')
+    await refreshDisplays()
   } finally {
     state.hardwarePending = false
     if (state.tab === 'Play') {

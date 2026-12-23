@@ -169,6 +169,7 @@ RWTexture2D<uint> second_lit : register(u1);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    RAW_GATE
     if (any(id.xy >= extent)) return;
 
     uint word = owners[id.xy];

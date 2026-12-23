@@ -203,7 +203,9 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the first.
+/// The display to go by: the one the game opens on ([`crate::windowplace::target`]),
+/// in HDR or not; if that is not known, the first output (of any card) in HDR,
+/// else the first.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -217,12 +219,29 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             }
         }
     }
-    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    let target = crate::windowplace::target().map(|t| t.device);
+    let picked = pick_output(&all, target.as_deref(), device, |d| {
+        d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    })?;
     Some(all[picked])
 }
 
-fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+/// An output's GDI name.
+fn device(d: &DXGI_OUTPUT_DESC1) -> String {
+    let end = d.DeviceName.iter().position(|&c| c == 0).unwrap_or(d.DeviceName.len());
+    String::from_utf16_lossy(&d.DeviceName[..end])
+}
+
+fn pick_output<T>(
+    all: &[T],
+    target: Option<&str>,
+    device: impl Fn(&T) -> String,
+    hdr: impl Fn(&T) -> bool,
+) -> Option<usize> {
+    target
+        .and_then(|name| all.iter().position(|d| device(d).eq_ignore_ascii_case(name)))
+        .or_else(|| all.iter().position(hdr))
+        .or((!all.is_empty()).then_some(0))
 }
 
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -414,9 +433,32 @@ mod tests {
 
     #[test]
     fn an_hdr_display_is_picked_before_the_first() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+        let pick = |all: &[bool]| pick_output(all, None, |_| String::new(), |&h| h);
+        assert_eq!(pick(&[false, true, true]), Some(1));
+        assert_eq!(pick(&[false, false]), Some(0));
+        assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn the_games_display_is_picked_in_hdr_or_not() {
+        let output = |name: &str, space| {
+            let mut d = DXGI_OUTPUT_DESC1 { ColorSpace: space, ..Default::default() };
+            for (to, from) in d.DeviceName.iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+            d
+        };
+        let hdr = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let all = [
+            output(r"\\.\DISPLAY1", Default::default()),
+            output(r"\\.\DISPLAY2", hdr),
+            output(r"\\.\DISPLAY3", Default::default()),
+        ];
+        let pick = |target| pick_output(&all, target, device, |d| d.ColorSpace == hdr);
+        assert_eq!(pick(Some(r"\\.\display3")), Some(2));
+        assert_eq!(pick(Some(r"\\.\DISPLAY2")), Some(1));
+        assert_eq!(pick(Some(r"\\.\DISPLAY9")), Some(1));
+        assert_eq!(pick(None), Some(1));
     }
 
     #[test]

@@ -344,7 +344,7 @@ enum Limit {
 fn parse_limit(value: &str) -> Limit {
     match value.trim() {
         "" | "0" | "off" => Limit::Off,
-        "base" => Limit::Base,
+        "1" | "base" => Limit::Base,
         "output" => Limit::Output,
         other => match other.parse::<u32>() {
             Ok(us @ 1_000..=200_000) => Limit::Fixed(us),
@@ -371,6 +371,7 @@ fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32) ->
 fn limit_now(wanted: u8) -> u32 {
     static LIMIT: OnceLock<Limit> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| parse_limit(&std::env::var("LARP_SL_REFLEX_LIMIT").unwrap_or_default()));
+    // The Present gate never requests a Streamline limit on its own.
     if limit == Limit::Off {
         return 0;
     }
@@ -1249,10 +1250,14 @@ pub(crate) fn interface() -> Result<Query, String> {
     static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
     QUERY
         .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
             let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            // SAFETY: a terminated name.
-            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            // The profile helper can be elevated. Only Wine uses a local DXVK-NVAPI shim.
+            let flags = if crate::vendor::runs_under_wine() { 0 } else { LOAD_LIBRARY_SEARCH_SYSTEM32 };
+            // SAFETY: a terminated name and a null reserved handle.
+            let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
             if module.is_null() {
                 return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
             }
@@ -1649,12 +1654,12 @@ pub(crate) fn submit_end_before_pace() {
 }
 
 /// Publish the frame for Streamline and Frame Warp before preparing the picture.
-pub(crate) fn present_prepare() -> u64 {
-    let Some(api) = api() else { return 0 };
+pub(crate) fn present_prepare() -> PresentFrame {
+    let Some(api) = api() else { return PresentFrame(0) };
     let mut frames = frames();
     let frame = frames.present_prepare(number, &mut |frame, kind| mark(api, frame, kind));
     PRESENTING.store(frame, Relaxed);
-    frame
+    PresentFrame(frame)
 }
 
 pub(crate) fn present_call_begin(frame: u64) {
@@ -1670,10 +1675,14 @@ pub(crate) fn present_call_end(frame: u64) {
 }
 
 /// Retire the frame even when preparation returned without a DXGI call.
-pub(crate) fn present_finish(frame: u64) {
-    PRESENTING.store(0, Relaxed);
-    if frame != 0 && let Some(api) = api() {
-        frames().present_finish(frame, &mut |frame, kind| mark(api, frame, kind));
+pub(crate) struct PresentFrame(u64);
+
+impl Drop for PresentFrame {
+    fn drop(&mut self) {
+        PRESENTING.store(0, Relaxed);
+        if self.0 != 0 && let Some(api) = api() {
+            frames().present_finish(self.0, &mut |frame, kind| mark(api, frame, kind));
+        }
     }
 }
 
@@ -1719,11 +1728,27 @@ mod tests {
         for value in ["", "0", "off", "999", "200001", "-1000", "4294967296", "other"] {
             assert_eq!(parse_limit(value), Limit::Off, "{value}");
         }
+        assert_eq!(parse_limit("1"), Limit::Base);
         assert_eq!(parse_limit("base"), Limit::Base);
         assert_eq!(parse_limit("output"), Limit::Output);
         for us in [1_000, 16_667, 200_000] {
             assert_eq!(parse_limit(&us.to_string()), Limit::Fixed(us));
         }
+    }
+
+    #[test]
+    fn explicit_streamline_limit_works_with_the_present_gate_enabled() {
+        if crate::descriptor::stage::run_isolated_with(
+            "reflex::tests::explicit_streamline_limit_works_with_the_present_gate_enabled",
+            |cmd| {
+                cmd.env("LARP_PRESENT_GATE", "1").env("LARP_SL_REFLEX_LIMIT", "1");
+            },
+        ) {
+            return;
+        }
+        crate::frame::apply_live_fps(Some(30));
+        assert_eq!(limit_now(Mode::On as u8), 33_333);
+        assert_eq!(limit_now(Mode::Off as u8), 0);
     }
 
     #[test]

@@ -8,13 +8,14 @@ import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls }
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
 const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
+  'presetControls', 'verdict', 'renderGraphicsTop', 'showPreset', 'focusRow', 'runAction',
   'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
-  'displayChoice', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
+  'displayChoice', 'isAutoDefault', 'defaultChoiceLabel', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
 const nodes = [
   ...source.statements.filter(node => !ts.isImportDeclaration(node)),
   ...statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text) ||
-    ts.isVariableStatement(node) && node.declarationList.declarations[0].name.getText() === 'TITLE_CASE'),
+    ts.isVariableStatement(node) && ['TITLE_CASE', 'customHint'].includes(node.declarationList.declarations[0].name.getText())),
 ]
 const script = launcherScript(nodes.map(node => node.getText().replace(/^export /, '')).join('\n'))
 const title = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
@@ -32,7 +33,7 @@ function fixture(arch = 'ampere') {
     t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
-    renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
+    clearTrimUndo() {}, compactGpuName: String, renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
     renderProfileSelect: () => '<select>',
     forkDefaultProfile() { app.config.activeProfile = 'Mine' },
     refreshSettingsViewPreservingFocus() {}, saveConfig: async () => {},
@@ -41,6 +42,75 @@ function fixture(arch = 'ampere') {
   runInNewContext(script, withDlss(app))
   return app
 }
+
+function presetButton(html, id) {
+  const button = [...html.matchAll(/<button\b[^>]*>/g)].map(match => match[0])
+    .find(tag => tag.includes('id="graphics-' + id + '"'))
+  assert.ok(button, 'missing preset button: ' + id)
+  assert.match(button, /role="radio"/)
+  assert.match(button, /data-action="graphics-preset"/)
+  assert.ok(button.includes('data-profile="' + id + '"'))
+  return button
+}
+
+function assertCustom(html, active, enabled) {
+  const button = presetButton(html, 'custom')
+  assert.equal(button.includes('aria-checked="true"'), active)
+  assert.equal(button.includes('disabled'), !enabled)
+  assert.equal(button.includes('title="Restore custom settings"'), enabled)
+}
+
+// Use the rendered action and profile to exercise the same dispatcher as a button click.
+async function clickPreset(app, id, html = app.renderGraphicsTop({})) {
+  const button = presetButton(html, id)
+  assert.doesNotMatch(button, /disabled/)
+  await app.runAction(button.match(/data-action="([^"]+)"/)[1], {
+    dataset: { profile: button.match(/data-profile="([^"]+)"/)[1] },
+  })
+}
+
+test('the labeled graphics buttons and search results save and restore Custom for every quality tier', async () => {
+  for (const id of ['max-fps', 'performance', 'balanced', 'quality']) {
+    const app = fixture()
+    app.values.draw_scale = '92%'
+    const before = { ...app.values }
+    const html = app.renderGraphicsTop({ budget_gb: 12, reasons: [] })
+    assert.match(html, />Quality preset<\/div>\s*<div class="looks" role="radiogroup" aria-label="Quality preset">/)
+    assert.deepEqual([...html.matchAll(/data-art="([^"]+)"/g)].map(m => m[1]), ['max-fps', 'performance', 'balanced', 'quality'])
+    assert.equal(html.match(/tabindex="0"/g).length, 1)
+    assertCustom(html, true, false)
+    await clickPreset(app, id, html)
+    assert.equal(app.customPreset().settings.draw_scale, '92%')
+    for (const row of [app.renderGraphicsTop({}), app.renderPresetRow()]) {
+      assert.match(presetButton(row, id), /aria-checked="true"\s+tabindex="0"/)
+      assertCustom(row, false, true)
+      assert.match(row, /data-action="undo-preset"/)
+    }
+    await clickPreset(app, 'custom', app.renderPresetRow())
+    assert.deepEqual(app.values, before)
+    assertCustom(app.renderGraphicsTop({}), true, false)
+    await app.runAction('undo-preset')
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, id)
+    assert.doesNotMatch(app.renderGraphicsTop({}), /undo-preset/)
+    assertCustom(app.renderGraphicsTop({}), false, true)
+  }
+})
+
+test('hovering Custom previews the saved mix without applying it', async () => {
+  const app = fixture()
+  app.values.draw_scale = '92%'
+  await clickPreset(app, 'balanced')
+  const info = { dataset: {} }
+  app.el = () => info
+  app.document = { querySelector: () => null, querySelectorAll: () => [] }
+  app.settingCopy = Object.fromEntries(['upscaler_mode', 'texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
+    .map(label => [label, { label }]))
+  app.formatSliderReadout = (_, text) => ({ text })
+  app.focusRow({ target: { closest: selector => selector === '.look' ? { dataset: { profile: 'custom' } } : null } })
+  assert.match(info.innerHTML, /Restore custom settings.*92%/s)
+  assert.equal(app.writes.length, 1)
+  assert.equal(app.values.draw_scale, '80%')
+})
 
 test('all four graphics tiers preserve the console profile and personal choices on both vendors', () => {
   for (const arch of ['blackwell', 'rdna3']) {
@@ -371,8 +441,8 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   const app = fixture()
   const html = app.fields(['preset','console'])
   assert.match(html, /Quality preset.*Console profile/s)
-  assert.match(html, /data-profile="balanced"/)
-  assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
+  assert.doesNotMatch(html, /<select[^>]*id="graphics-preset"/)
+  assertCustom(html, true, false)
   assert.match(app.defaultResolutionLabel(), /Auto \(1920×1080\)/)
   const { displayWidth, displayHeight } = app.hardware
   Object.assign(app.hardware, { displayWidth: 3840, displayHeight: 1600 })
@@ -404,7 +474,7 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   Object.assign(app.values, { frame_rate: '60', hdr: 'off', motion_blur: 'off', depth_of_field: 'on', frame_generation: 'off' })
   assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'performance')
   app.values.draw_scale = '90%'
-  assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
+  assertCustom(app.renderPresetRow(), true, false)
   assert.match(app.renderPresetRow(), /undo-preset/)
   app.config.activeProfile = 'Other'
   app.undoGraphicsPreset()
@@ -521,4 +591,80 @@ test('Graphics distinguishes queued, installing and manual DLSS and updates only
   s.runtimeProgress = undefined
   s.runtimeAuto = { manages: () => false, queuedIds: [] }
   assert.match(s.renderDlssRuntimeCallouts(), /data-runtime="dlss"/)
+})
+
+test('Custom survives multiple presets and restart, without forking Default twice or changing console details', async () => {
+  const storage = new Map()
+  const localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
+  const app = fixture()
+  let forks = 0
+  app.forkDefaultProfile = () => { forks++; app.config.activeProfile = 'Mine' }
+  app.localStorage = localStorage
+  app.config.launch.useMfgUnlocker = true
+  Object.assign(app.values, { frame_generation: 'off', frame_generator: 'dlss', draw_scale: '92%', lod_scale: '0.25' })
+  const before = { ...app.values }
+  await clickPreset(app, 'quality')
+  await clickPreset(app, 'performance')
+  assert.equal(forks, 1)
+  assert.equal(storage.size, 1)
+  assert.match(presetButton(app.renderGraphicsTop({}), 'performance'), /aria-checked="true"/)
+  assertCustom(app.renderGraphicsTop({}), false, true)
+  const next = fixture()
+  Object.assign(next, { config: structuredClone(app.config), values: { ...app.values }, localStorage })
+  next.config.paths.dataDir = 'elsewhere'
+  assertCustom(next.renderGraphicsTop({}), false, false)
+  next.config.paths.dataDir = 'data'
+  next.config.activeProfile = 'Other'
+  next.applyGraphicsPreset('custom')
+  assert.equal(next.writes.length, 0)
+  next.config.activeProfile = 'Mine'
+  next.values.bvh_quality = 'ultra'
+  assertCustom(next.renderGraphicsTop({}), false, true)
+  await clickPreset(next, 'custom')
+  assert.deepEqual(next.values, { ...before, bvh_quality: 'ultra' })
+  assert.equal(next.config.launch.useMfgUnlocker, true)
+  assertCustom(next.renderGraphicsTop({}), true, false)
+  await next.runAction('undo-preset')
+  assert.equal(next.graphicsPresets().find(next.matchesPreset).id, 'performance')
+})
+
+test('a profile redraw stays usable after editing and a new custom mix replaces the old one', () => {
+  const app = fixture()
+  app.editingProfile = true
+  assert.doesNotMatch(presetButton(app.renderPresetRow(), 'quality'), /disabled/)
+  app.applyGraphicsPreset('quality')
+  assert.equal(app.writes.length, 0)
+  app.editingProfile = false
+  app.applyGraphicsPreset('quality')
+  app.values.draw_scale = '90%'
+  app.applyGraphicsPreset('balanced')
+  app.applyGraphicsPreset('custom')
+  assert.equal(app.values.draw_scale, '90%')
+  app.applyGraphicsPreset('performance')
+  for (const pending of [{ hardwarePending: true }, { hardwarePending: false, settingsLoaded: false }]) {
+    Object.assign(app, pending)
+    const html = app.renderGraphicsTop({})
+    assertCustom(html, false, false)
+    assert.match(presetButton(html, 'quality'), /disabled/)
+    assert.match(html, /data-action="undo-preset" disabled/)
+  }
+})
+
+test('Custom respects new Linux pins and ignores unrelated keys from storage', () => {
+  const app = fixture()
+  app.values.draw_scale = '90%'
+  app.applyGraphicsPreset('quality')
+  const next = fixture()
+  Object.assign(next, { config: app.config, values: app.values })
+  const saved = app.customPreset()
+  saved.launch.console = 'series-x'
+  saved.settings.reflex = 'boost'
+  next.config.linux = { pins: { upscaler: 'fsr', frame_generation: 'off' } }
+  next.localStorage = { getItem: () => '{' }
+  assertCustom(next.renderPresetRow(), false, false)
+  next.localStorage.getItem = () => JSON.stringify(saved)
+  next.applyGraphicsPreset('custom')
+  assert.equal(next.writes[0].draw_scale, '90%')
+  for (const key of ['upscaler', 'frame_generation', 'reflex']) assert.ok(!(key in next.writes[0]))
+  assert.equal(next.config.launch.console, 'series-s')
 })

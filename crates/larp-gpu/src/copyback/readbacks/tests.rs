@@ -384,3 +384,70 @@ fn readback_write_ranges_on_hardware() {
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+/// Stores one word after `rounds` dependent steps, so that a copy recorded
+/// right behind the dispatch would run ahead of a store it does not wait for.
+const SLOW_STORE: &str = r#"
+RWByteAddressBuffer result : register(u0);
+cbuffer Rounds : register(b0) { uint rounds; };
+[RootSignature("UAV(u0), RootConstants(num32BitConstants=1, b0)")]
+[numthreads(1, 1, 1)]
+void main() {
+    uint value = 1;
+    [loop] for (uint i = 0; i < rounds; ++i) value = value * 1664525u + 1013904223u;
+    result.Store(0, value);
+}
+"#;
+
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn a_shader_write_right_before_the_copy_lands_on_hardware() {
+    const ROUNDS: u32 = 2_000_000;
+    let host = crate::host::host().expect("LARP D3D12 host");
+    let queue = adapter_and_queue(host);
+    let code = crate::host::compile(SLOW_STORE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+    // SAFETY: the shader's container holds its root signature and outlives both calls.
+    let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pipeline = host.device.CreateComputePipelineState(&desc).unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        (root, pipeline)
+    };
+    let guest = Guest::new();
+    let shadow = guest.create();
+    // Each round ends elsewhere: a copy that ran too early finds the last one's word.
+    let mut late = Vec::new();
+    for turn in 0..64u32 {
+        let rounds = ROUNDS + turn;
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list; the pipeline and the buffer outlive the wait below.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootUnorderedAccessView(0, shadow.buffer.GetGPUVirtualAddress());
+            list.list.SetComputeRoot32BitConstant(1, rounds, 0);
+            list.list.Dispatch(1, 1, 1);
+        }
+        shadow.gpu_writes(&list, guest.address() as u64, 4);
+        list.close();
+        let mut tail = None;
+        copyback::behind(host, &[&list], u64::from(turn) + 1, &mut Vec::new(), &mut tail);
+        let mut commands = vec![Some(list.list.cast().unwrap())];
+        tail.expect("readback commands").close(u64::from(turn) + 1, &mut commands);
+        gpu_finished(host, &queue, &commands);
+        list.land_readbacks_for_test();
+        let want = (0..rounds).fold(1u32, |v, _| v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        // SAFETY: delivery has ended on this thread; the guest owns SIZE bytes.
+        let got = unsafe { guest.pointer().cast::<u32>().read_unaligned() };
+        eprintln!("turn {turn}: landed {got:#010x}, the shader stored {want:#010x}");
+        if got != want {
+            late.push(turn);
+        }
+    }
+    assert!(late.is_empty(), "copied ahead of the shader's write in turns {late:?}");
+}

@@ -405,7 +405,7 @@ fn launch_choices(opt: &config::LaunchOptions) -> String {
 fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_json::Value> {
     let serde_json::Value::Object(values) = serde_json::json!({
         "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
-        "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
+        "dlssPreset": opt.dlss_preset, "rrPreset": opt.rr_preset, "dlssInt8": opt.dlss_int8,
         "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
         "disableNativeMods": opt.disable_native_mods, "prepareMode": opt.prepare_mode,
         "lazyPipelines": opt.lazy_pipelines, "gpuCrashDiagnostics": opt.gpu_crash_diagnostics,
@@ -413,6 +413,7 @@ fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_j
         "vsync": opt.vsync, "allowTearing": opt.allow_tearing, "ultrawide": opt.ultrawide,
         "mipBias": opt.mip_bias, "streamBudget": opt.stream_budget, "cardBudget": opt.card_budget,
         "keptMipsMb": opt.kept_mips_mb, "subrenderWorkers": opt.subrender_workers,
+        "gameDisplay": crate::displays::kind(&opt.game_display),
     }) else {
         unreachable!("an object literal")
     };
@@ -434,12 +435,14 @@ pub(crate) async fn build_diagnostics(
     let base = state.base.clone();
     let history = state.runner.history.lock().unwrap().clone();
     async_runtime::spawn_blocking(move || {
+        let mut hw = hardware::for_diagnostics();
+        (hw.display_width, hw.display_height) = crate::displays::output(&config).unzip();
         report(
             &config,
             &base,
             &history,
             lines_per_source.unwrap_or(40),
-            &hardware::for_diagnostics(),
+            &hw,
         )
     })
     .await
@@ -489,6 +492,65 @@ fn gpu_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String> {
     lines
 }
 
+fn memory_field(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() { "unknown".into() } else { trimmed.into() }
+}
+
+fn memory_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String> {
+    let modules = &hw.memory_modules;
+    if modules.is_empty() {
+        return Vec::new();
+    }
+    let total = modules.iter().fold(0u64, |total, m| total.saturating_add(m.capacity_bytes));
+    let gib = total as f64 / (1u64 << 30) as f64;
+    let size = if (gib - gib.round()).abs() < 0.05 {
+        format!("{gib:.0} GB")
+    } else {
+        format!("{gib:.1} GB")
+    };
+    let layout = crate::memory::layout(modules);
+    let speed = modules[0].speed_mts;
+    let speed = if speed != 0 && modules.iter().all(|m| m.speed_mts == speed) {
+        format!(", {speed} MT/s")
+    } else {
+        String::new()
+    };
+    let unit = if modules.len() == 1 { "module" } else { "modules" };
+    let mut lines = vec![format!(
+        "Memory: {size}, {} {unit}, {}{speed}",
+        modules.len(),
+        crate::memory::layout_label(&layout),
+    )];
+    for module in modules {
+        let speed = if module.speed_mts == 0 {
+            "unknown speed".to_owned()
+        } else {
+            format!("{} MT/s", module.speed_mts)
+        };
+        lines.push(format!(
+            "RAM module: {} | Bank: {} | {} MiB | {speed} | {}",
+            memory_field(&module.locator),
+            memory_field(&module.bank),
+            module.capacity_bytes >> 20,
+            crate::memory::memory_type_name(module.memory_type),
+        ));
+    }
+    if let Some(scrub) = scrub {
+        lines.iter().map(|line| scrub.line(line)).collect()
+    } else {
+        lines
+    }
+}
+
+pub(crate) fn startup_memory_lines(hw: &hardware::Hardware) -> Vec<String> {
+    memory_lines(hw, None)
+}
+
 fn report(
     config: &Config,
     base: &Path,
@@ -503,12 +565,14 @@ fn report(
     let launcher_build = env!("VODKA_BUILD_ID");
     let version = updater::CURRENT_VERSION;
     let runtime = runtime_version(build.as_deref(), launcher_build, version);
+    let mut devices = gpu_lines(hw, Some(&scrub));
+    devices.extend(memory_lines(hw, Some(&scrub)));
     let mut text = format!(
         "VODKA diagnostics\nLauncher {version} (build {launcher_build})\nRuntime {runtime} (build {})\n\
          OS: {}\n{}\nLogical cores: {}\n",
         build.as_deref().unwrap_or(UNKNOWN),
         scrub.line(&hw.os),
-        gpu_lines(hw, Some(&scrub)).join("\n"),
+        devices.join("\n"),
         hw.logical_cores,
     );
     // Never serialize Config or free-form paths. Launch choice strings must

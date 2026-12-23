@@ -298,15 +298,17 @@ fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
 #[cfg(windows)]
 mod custom_frame {
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
-                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
-                MonitorFromWindow,
+                ClientToScreen, CreateSolidBrush, DCX_CACHE, DCX_WINDOW, DeleteObject,
+                ExcludeClipRect, FillRect, GetDCEx, GetMonitorInfoW, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+                ReleaseDC,
             },
         },
         UI::{
@@ -499,8 +501,7 @@ mod custom_frame {
     }
 
     fn paint_chrome(hwnd: HWND, color: u32, dark: bool) {
-        // Tao leaves narrow non-client strips on all four edges. Paint both
-        // surfaces to match --frame, even when Windows uses a different theme.
+        // Match the DWM frame to --frame, even when Windows uses a different theme.
         for (attribute, value) in [
             (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
             (DWMWA_BORDER_COLOR, color),
@@ -516,6 +517,40 @@ mod custom_frame {
         }
     }
 
+    // Without WS_CAPTION, DefWindowProc draws the classic light sizing border.
+    // DWMWA_BORDER_COLOR only covers the outer DWM frame, so fill the strip
+    // between that frame and the client area here (newpdv, #5063).
+    fn paint_strips(hwnd: HWND, color: u32) {
+        // SAFETY: called on the owning thread. The client area is excluded, so
+        // the fill never touches the webview. DC and brush are released below.
+        unsafe {
+            let (mut window, mut client, mut origin) =
+                (RECT::default(), RECT::default(), POINT::default());
+            if GetWindowRect(hwnd, &mut window).is_err()
+                || GetClientRect(hwnd, &mut client).is_err()
+                || !ClientToScreen(hwnd, &mut origin).as_bool()
+            {
+                return;
+            }
+            let dc = GetDCEx(Some(hwnd), None, DCX_WINDOW | DCX_CACHE);
+            if dc.is_invalid() {
+                return;
+            }
+            let (x, y) = (origin.x - window.left, origin.y - window.top);
+            ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom);
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: window.right - window.left,
+                bottom: window.bottom - window.top,
+            };
+            let brush = CreateSolidBrush(COLORREF(color));
+            FillRect(dc, &bounds, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd), dc);
+        }
+    }
+
     pub(super) fn set_chrome(hwnd: HWND, color: u32, dark: bool) {
         // Pack the 24-bit COLORREF and dark flag into the subclass reference
         // data. WM_NCDESTROY removes it with the subclass, without allocation.
@@ -524,6 +559,7 @@ mod custom_frame {
         unsafe {
             if GetWindowSubclass(hwnd, Some(frame), FRAME_ID, None).as_bool() {
                 let _ = SetWindowSubclass(hwnd, Some(frame), FRAME_ID, data);
+                paint_strips(hwnd, color);
             }
         }
         paint_chrome(hwnd, color, dark);
@@ -542,6 +578,15 @@ mod custom_frame {
                 (*(l.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
             } else if msg == WM_NCDESTROY {
                 let _ = RemoveWindowSubclass(hwnd, Some(frame), id);
+            } else if msg == WM_NCACTIVATE {
+                // -1 keeps DefWindowProc from drawing the classic border. Tao
+                // still sees the message and tracks the focus.
+                return DefSubclassProc(hwnd, msg, w, LPARAM(-1));
+            } else if msg == WM_NCPAINT
+                && let Some((color, _)) = cached_chrome(hwnd)
+            {
+                paint_strips(hwnd, color);
+                return LRESULT(0);
             }
             let res = DefSubclassProc(hwnd, msg, w, l);
             if msg == WM_WINDOWPOSCHANGING
@@ -657,6 +702,39 @@ mod custom_frame {
             ).is_ok() {
                 assert_eq!(corner, DWMWCP_ROUND);
             }
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_classic_border_is_never_drawn_once_the_theme_is_known() {
+        use std::cell::RefCell;
+        use windows::core::w;
+        thread_local! {
+            static SEEN: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+        }
+        // Installed first, so it gets what `frame` passes on (as tao does).
+        unsafe extern "system" fn below(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+        ) -> LRESULT {
+            if matches!(msg, WM_NCPAINT | WM_NCACTIVATE) {
+                SEEN.with_borrow_mut(|seen| seen.push((msg, l.0)));
+            }
+            // SAFETY: forwards the message Windows passed in.
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        // SAFETY: a hidden test window on this thread, destroyed before return.
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""),
+                WS_OVERLAPPEDWINDOW, 20, 20, 1040, 700, None, None, None, None).unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(below), 7, 0).as_bool());
+            install(hwnd);
+            set_chrome(hwnd, 0x00_20_18_10, true);
+            SEEN.with_borrow_mut(Vec::clear);
+            SendMessageW(hwnd, WM_NCPAINT, Some(WPARAM(1)), Some(LPARAM(0)));
+            SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert_eq!(SEEN.take(), [(WM_NCACTIVATE, -1)]);
             assert!(!IsWindowVisible(hwnd).as_bool());
             DestroyWindow(hwnd).unwrap();
         }

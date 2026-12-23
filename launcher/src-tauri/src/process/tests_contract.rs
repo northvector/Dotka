@@ -180,6 +180,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ultimate_edition: true,
         vice_city_pack: true,
         dlss_preset: "K".into(),
+        rr_preset: "F".into(),
         dlss_int8: "m-int8".into(),
         mip_bias: Some(-0.5),
         subrender_workers: 5,
@@ -266,6 +267,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
         ("LARP_DLSS_PRESET", "K"),
+        ("LARP_RR_PRESET", "F"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),
         ("LARP_DS_LIGHTBAR", "amber"),
@@ -494,6 +496,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     let root = temp.path();
     let mut config = fixture(root);
     config.launch.dlss_preset = "K".into();
+    config.launch.rr_preset = "E".into();
     config.launch.dlss_int8 = "m-int8".into();
     for vendor in [None, Some(0x1002), Some(0x8086)] {
         assert!(configure_for_vendor(&mut config.clone(), Kind::Profile, vendor).is_err());
@@ -502,6 +505,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
             assert!(!configure_for_vendor(&mut effective, kind, vendor).unwrap());
             assert!(!effective.launch.use_mfg_unlocker);
             assert_eq!(effective.launch.dlss_preset, "default");
+            assert_eq!(effective.launch.rr_preset, "auto");
             assert_eq!(effective.launch.dlss_int8, "off");
         }
     }
@@ -531,12 +535,12 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
-    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET RR_PRESET
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
-    KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
+    KEPT_MIPS_MB DSTORAGE_CACHE_GB DISPLAY RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
     HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE PANEL_KEY COLOR_FILTER";

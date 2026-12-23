@@ -20,11 +20,21 @@ pub(crate) struct Crash {
     /// The unhandled exception this child reported before it ended with
     /// another status (0xC0000409 after an access violation), if any.
     exception_code: Option<u32>,
+    /// Canonical device reason, separate from the process exit and exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removal_reason: Option<String>,
     faulting_module: Option<String>,
     faulting_offset: Option<u64>,
     likely_cause: &'static str,
     next_steps: Vec<&'static str>,
     confidence: Confidence,
+}
+
+#[cfg(test)]
+impl Crash {
+    pub(super) fn steps(&self) -> &[&'static str] {
+        &self.next_steps
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,8 +68,10 @@ struct Evidence<'a> {
     import: Option<&'a str>,
     startup: Option<StartupError>,
     image: Option<ImageError>,
+    unknown_build: bool,
     panic: bool,
     archive: bool,
+    low_memory: bool,
     watchdog: bool,
     rtss_dlss_fg: bool,
     /// A long wait for the graphics card was under way at the fault.
@@ -89,15 +101,25 @@ const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for t
 const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
+const NO_MODS: &str = "Try again without mods.";
+const LOW_MEMORY_STEPS: &[&str] = if crate::platform::WRAPPED {
+    &[NO_MODS]
+} else {
+    &[
+        "Open Windows Security → App & browser control → Exploit protection settings, and check that Bottom-up ASLR and High-entropy ASLR are on.",
+        "Restart Windows.",
+        NO_MODS,
+    ]
+};
 const ACCESS: u32 = 0xc000_0005;
 const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
 const RTSS_STEPS: &[&str] = &[
     "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
-/// Where players of driver 621.47 crashed again and again (#911, #1176 and
-/// #4317, #4513, with frame generation). Another driver has other code there.
-const NVIDIA_SITES: [u64; 3] = [0x460b97, 0xfd8ab9, 0xb1722c];
+/// Background shader compilation faults seen on driver 621.47, with and
+/// without frame generation. Other driver versions can have different offsets.
+const NVIDIA_SITES: [u64; 5] = [0x460b97, 0xfd8ab9, 0xb1722c, 0xb17200, 0x528d58];
 
 // Specific evidence precedes code-only fallbacks. One row per rule, first match wins.
 #[rustfmt::skip]
@@ -109,18 +131,19 @@ const RULES: &[Rule] = &[
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
     Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK in System → Runtimes." }]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
-    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
+    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild) || e.unknown_build && e.image == Some(ImageError::Load), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
+    Rule("low-memory", |e| e.low_memory, Likely, "Something is using memory the game needs, so the game could not start.", LOW_MEMORY_STEPS),
     Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
-    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
+    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. This address matches a fault in the background shader compiler in driver 621.47.", &["Try another NVIDIA driver version.", "Turning off frame generation may make this crash less likely."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
-    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll" | "amd_fidelityfx_framegeneration_dx12.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &[BACK_UP_SAVES, "If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
     Rule("mission-read", |e| e.script_fault == Some(0x3de5030), Likely, "The game crashed while running a mission script.", &["Try the mission again.", BACK_UP_SAVES, "This crash seems more common on hard disks. One player got past it on an SSD. Try copying the game to an SSD and running it from there. Please include the crash log in your report.", LOGS]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
@@ -178,10 +201,12 @@ pub(super) fn classify(
         image: (hex == 1 && tail.is_empty() && diagnostics.panic.is_none())
             .then_some(diagnostics.image_error)
             .flatten(),
+        unknown_build: diagnostics.unknown_build,
         panic: matches!(hex, 101 | 0xc000_0409)
             && ((diagnostics.panic.is_some() && tail.is_empty())
                 || tail.starts_with("larp: panic on thread ")),
         archive: diagnostics.archive_hint(Kind::Play, code).is_some(),
+        low_memory: diagnostics.low_memory_crash(Kind::Play, code, tail),
         watchdog: matches!(fault, ACCESS | 0x8000_0003)
             && site.is_some_and(|(name, offset)| {
                 name.starts_with("larp-image-")
@@ -202,6 +227,11 @@ pub(super) fn classify(
         id,
         exit_code,
         exception_code: primary.map(|(code, _)| code),
+        removal_reason: if id == "gpu" && hex == 0x887A_0005 {
+            super::removal_reason(tail)
+        } else {
+            None
+        },
         faulting_module: module.map(str::to_owned),
         faulting_offset: site.map(|(_, offset)| offset),
         likely_cause,
@@ -242,12 +272,20 @@ mod tests {
     use crate::process::Line;
 
     fn card(code: u32, stderr: &[&str], vendor: Option<u32>) -> Crash {
+        card_from(code, stderr.iter().map(|&text| ("stderr", text)), vendor)
+    }
+
+    fn card_from<'a>(
+        code: u32,
+        lines: impl IntoIterator<Item = (&'static str, &'a str)>,
+        vendor: Option<u32>,
+    ) -> Crash {
         let mut d = Diagnostics::default();
-        for text in stderr {
+        for (source, text) in lines {
             d.observe(
                 Kind::Play,
                 &Line {
-                    source: "stderr",
+                    source,
                     text: text.to_string(),
                 },
                 &text.to_ascii_lowercase(),
@@ -331,6 +369,18 @@ mod tests {
     }
 
     #[test]
+    fn fsr_frame_generation_faults_are_named_by_the_fault_site_only() {
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let crash = card(ACCESS, &[fault], Some(0x1002));
+        assert_eq!((crash.id, crash.confidence), ("frame-gen", Likely));
+        assert_eq!(crash.faulting_module.as_deref(), Some("amd_fidelityfx_framegeneration_dx12.dll"));
+        // On the stack below another module it proves nothing.
+        let other = "larp: unhandled exception 0xc0000005 at other.dll+0x10";
+        let stack = [other, "  #1  amd_fidelityfx_framegeneration_dx12.dll+0x29ae"];
+        assert_eq!(card(ACCESS, &stack, Some(0x1002)).id, "access");
+    }
+
+    #[test]
     fn code_only_rules_do_not_invent_a_module_or_driver_version() {
         for (code, expected) in [
             (0x8000_0003, "breakpoint"),
@@ -347,6 +397,22 @@ mod tests {
             assert_eq!(crash.faulting_module, None);
             assert!(!crash.next_steps.join(" ").contains("driver"));
         }
+    }
+
+    #[test]
+    fn play_card_keeps_the_device_reason_separate_from_the_exit() {
+        let lines = [
+            "larp: host GPU failure: relay fences; device removed: Access denied.",
+            "Read-only resource. (0x887A002B); no debug layer messages",
+        ];
+        let crash = card(0x887A_0005, &lines, None);
+        let json = serde_json::to_value(&crash).unwrap();
+        assert_eq!(json["id"], "gpu");
+        assert_eq!(json["exitCode"], 0x887A_0005_u32);
+        assert_eq!(json["removalReason"], "DXGI_ERROR_ACCESS_DENIED (0x887A002B)");
+        assert!(json["exceptionCode"].is_null());
+        assert!(card(0x887A_0007, &lines, None).removal_reason.is_none());
+        assert!(card(0x887A_0005, &lines[..1], None).removal_reason.is_none());
     }
 
     #[test]
@@ -522,13 +588,15 @@ mod tests {
 
     #[test]
     fn known_nvidia_addresses_get_their_own_advice() {
-        for site in ["0x460b97", "0xb1722c", "0xfd8ab9"] {
+        for site in ["0x460b97", "0xb1722c", "0xfd8ab9", "0xb17200", "0x528d58"] {
             let line = format!("larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+{site} (read 0x8: unmapped)");
             let crash = card(ACCESS, &[&line], Some(0x10de));
             assert_eq!(crash.id, "nvidia-driver", "{site}");
-            assert!(crash.likely_cause.contains("not known yet"));
+            assert!(crash.likely_cause.contains("background shader compiler"));
+            assert_eq!(crash.next_steps[0], "Try another NVIDIA driver version.");
+            assert!(crash.next_steps[1].contains("may make this crash less likely"));
             let message = crash.message();
-            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..3].iter().copied())), "{message}");
+            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..2].iter().copied())), "{message}");
         }
         for site in ["nvwgf2umx.dll+0x460be7", "nvwgf2umx.dll+0xb1724e"] {
             assert_eq!(card(ACCESS, &[&format!("larp: unhandled exception 0xc0000005 at {site}")], None).id, "frame-gen");
@@ -605,6 +673,23 @@ mod tests {
             card(1, &[load, "Stack backtrace:", "  0: main"], None).id,
             "load-image"
         );
+        // The two pipes may deliver the build notice and the load error in either order.
+        let unknown = ("stdout", "build          unknown (aaf62c49)");
+        let known = ("stdout", "build          Series X 1.0.2.1 (b99f876b)");
+        let failed = ("stderr", load);
+        assert_eq!(card_from(1, [unknown, failed], None).id, "game-build");
+        assert_eq!(card_from(1, [failed, unknown], None).id, "game-build");
+        assert_eq!(card_from(1, [known, failed], None).id, "load-image");
+        assert_eq!(card(1, &[unknown.1, load], None).id, "load-image");
+        assert_eq!(card_from(1, [unknown], None).id, "unknown");
+        assert_eq!(card_from(ACCESS, [unknown, failed], None).id, "access");
+        assert_eq!(card_from(1, [unknown, ("stderr", malformed)], None).id, "malformed-image");
+        assert_eq!(card_from(1, [unknown, failed, ("stderr", "Error: different")], None).id, "unknown");
+
+        let mut preparation = Diagnostics::default();
+        let line = Line { source: unknown.0, text: unknown.1.into() };
+        preparation.observe(Kind::Shaders, &line, &line.text.to_ascii_lowercase());
+        assert!(!preparation.unknown_build);
         for lines in [
             &[http][..],
             &[malformed, "Error: different"],

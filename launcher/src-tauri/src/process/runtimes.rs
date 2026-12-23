@@ -53,7 +53,7 @@ impl<'a> FrameGenChoice<'a> {
         let generator = match env("LARP_FRAME_GENERATOR").as_deref() {
             Some("1" | "dlss") => Some("dlss"),
             Some("2" | "fsr") => Some("fsr"),
-            Some("xess") => Some("xess"),
+            Some("3" | "xess") => Some("xess"),
             Some("4" | "xemfg") => Some("xemfg"),
             _ => None,
         }

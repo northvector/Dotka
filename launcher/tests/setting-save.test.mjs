@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements, withDlss } from './launcher-source.mjs'
-import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { launchFields, fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { bindingKeyId, shortcutConflict } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
@@ -11,9 +11,9 @@ import { vendor } from '../src/runtimePlan.ts'
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
-  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
+  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'isAutoDefault', 'defaultChoiceLabel', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
-  'saveSegmentedSetting', 'setLaunchOptionValue',
+  'saveSegmentedSetting', 'setLaunchOptionValue', 'decorateRow',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -85,13 +85,53 @@ test('the camera hint advertises F7 only while it switches views', () => {
 
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
+test('DLSS model selectors follow RR without losing the SR fallback', () => {
+  const app = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
+  app.config = { launch: { dlssPreset: 'K', rrPreset: 'F' } }
+  const locked = key => app.getFieldDimState(key).disabled
+  for (const up of ['dlss', 'default', 'off', 'fsr', 'xess']) {
+    app.values.upscaler = up
+    const available = ['dlss', 'default'].includes(up)
+    for (const rr of ['on', 'off', 'default']) {
+      app.values.ray_reconstruction = rr
+      assert.equal(locked('dlssPreset'), !available || rr === 'on')
+      assert.equal(locked('rrPreset'), !available || rr !== 'on')
+    }
+  }
+  app.hardware = amd
+  app.values.upscaler = 'default'
+  app.values.ray_reconstruction = 'on'
+  assert.ok(locked('rrPreset') && locked('dlssPreset'))
+  assert.deepEqual(app.config.launch, { dlssPreset: 'K', rrPreset: 'F' })
+})
+
+test('the per-row reset shortcut cannot clear a locked DLSS choice', () => {
+  const app = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
+  for (const key of ['dlssPreset', 'rrPreset']) {
+    const revert = { disabled: true }
+    const row = { querySelector: () => ({ querySelector: () => revert }) }
+    app.decorateRow(row, key)
+    assert.equal(revert.disabled, true)
+  }
+})
+
+test('DLSS model choices match NGX 310.9.16', () => {
+  const options = key => Object.fromEntries(launchFields.find(field => field.key === key).choices)
+  assert.deepEqual(options('rrPreset'), {
+    auto: 'Auto', F: 'F · Transformer Gen 2', E: 'E · Transformer Gen 1', D: 'D · Transformer Gen 1', default: 'NVIDIA default',
+  })
+  assert.deepEqual(options('dlssPreset'), {
+    default: 'Auto', M: 'M · Transformer Gen 2', L: 'L · Transformer Gen 2', K: 'K · Transformer Gen 1', J: 'J · Transformer Gen 1',
+  })
+})
+
 function detecting(tab, saved) {
   const app = launcher(undefined, saved)
   const probe = Promise.withResolvers()
   Object.assign(app, {
     tab, probe, config: { paths: { dataDir: 'A' }, launch: {} }, savingCount: 0,
     invoke(command) { assert.equal(command, 'hardware_info'); return probe.promise },
-    updateChrome() {}, updateFactsBar() {}, el() {},
+    refreshDisplays: async () => {}, updateChrome() {}, updateFactsBar() {}, el() {},
     updateQuickGraphics() { app.drawSettingsTabContent() },
     drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) + app.renderTitleSettingRow(app.definitions.get('frame_generation')) },
     renderSegmentedHtml(_kind, key, _current, _options, disabled) {
@@ -213,10 +253,10 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
 })
 
 test('Raw reflections can be changed only where DLSS runs, with DLSS and Ray Reconstruction on', () => {
-  const dim = (gpu, values) =>
+  const dim = (gpu, values, key = 'raw_reflections') =>
     Object.assign(launcher(gpu, values), {
       config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
-    }).getFieldDimState('raw_reflections')
+    }).getFieldDimState(key)
   for (const upscaler of ['default', 'dlss']) {
     assert.ok(!dim(nvidia, { upscaler, ray_reconstruction: 'on' })?.disabled, upscaler)
   }
@@ -234,6 +274,10 @@ test('Raw reflections can be changed only where DLSS runs, with DLSS and Ray Rec
   const radeon = { ...amd, vendorId: 0x1002, arch: 'rdna4', radeonDlss: true }
   assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, false)
   assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }).offHint, /Turn on .*Ray Reconstruction.* first/)
+  assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }, 'rrPreset').disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }, 'rrPreset').offHint, /Turn on .*Ray Reconstruction.* first/)
+  assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }, 'dlssPreset').disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }, 'dlssPreset').offHint, /its own preset/)
   // Auto is FSR on a Radeon.
   assert.match(dim(radeon, { upscaler: 'default', ray_reconstruction: 'on' }).offHint, /Turn on DLSS first/)
 })

@@ -6,12 +6,15 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod displays;
 mod first_run;
 mod hardware;
 mod instance;
+mod memory;
 mod mods;
 mod pcsetup;
 mod platform;
+mod playtime;
 mod process;
 mod profiles;
 mod quick_play;
@@ -758,7 +761,7 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("releases", "https://github.com/skuza-oss/vodka/releases"),
+    ("releases", "https://git.gtahub.st/skuza/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
     ("website", "https://vodka.build/"),
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
@@ -881,8 +884,8 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(config: Config) -> mods::ModList {
-    mods::list(&config)
+fn list_mods(state: State<'_, Launcher>, config: Config) -> mods::ModList {
+    mods::updates::list_with_sources(&state.base, &config)
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -893,6 +896,24 @@ fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<
         return Err("Stop the current operation before changing mods.".into());
     }
     reply(change())
+}
+
+#[tauri::command]
+fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summary> {
+    reply(mods::profiles::summary(&state.base))
+}
+
+#[tauri::command]
+fn edit_mod_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: mods::profiles::Action,
+    active: String,
+) -> Reply<Config> {
+    change_mod(&state, || {
+        platform::ready(&state.base)?;
+        mods::profiles::edit_checked(&state.base, config, action, &active)
+    })
 }
 
 #[tauri::command]
@@ -1052,6 +1073,7 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            displays::game_displays,
             check_path,
             is_bundled_shader_dir,
             check_bundled_shaders,
@@ -1063,6 +1085,8 @@ fn main() {
             export_profile,
             load_settings,
             load_vram_observed,
+            playtime::playtime_seconds,
+            playtime::reset_playtime,
             save_settings,
             load_bindings,
             save_bindings,
@@ -1089,11 +1113,15 @@ fn main() {
             open_logs,
             open_cache,
             list_mods,
+            list_mod_profiles,
+            edit_mod_profile,
             check_mods_dir,
             toggle_mod,
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
+            mods::updates::link_mod,
+            mods::updates::check_mod_update,
             open_link,
             pc_checks,
             pc_fix,
