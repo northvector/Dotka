@@ -507,6 +507,12 @@ pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
 }
 
+/// The host device is on a Radeon under native Windows that can run DLSS
+/// through [`crate::ngx_amd`]. NeuralHub has no DLSS for RDNA 2 yet.
+pub(crate) fn radeon_dlss() -> bool {
+    policy().vendor == Vendor::Amd && policy().family != GpuFamily::Rdna2 && !crate::host::on_wine()
+}
+
 /// Graphics shaders on NVIDIA use a runtime-zero CBV row offset (#2811).
 /// Queries the published translator fact so offline/stand-in and live hosts agree.
 pub(crate) fn dynamic_graphics_user_rows() -> bool {
@@ -1673,12 +1679,7 @@ mod tests {
                 "host.rs",
                 "if crate::vendor::Vendor::from(desc.VendorId) != crate::vendor::Vendor::Amd",
             ),
-            ("host.rs", "if policy.vendor == crate::vendor::Vendor::Nvidia {"),
             // Vendor-specific SDK eligibility and replay adapter verification.
-            (
-                "dlss.rs",
-                "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
-            ),
             ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
             (
                 "reflex.rs",

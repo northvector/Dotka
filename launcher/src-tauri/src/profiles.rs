@@ -112,6 +112,7 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "dlssPreset" => choices(config::DLSS_PRESETS),
         "rrPreset" => choices(config::RR_PRESETS),
         "dlssInt8" => choices(config::DLSS_INT8_MODES),
+        "radeonRuntime" => choices(config::RADEON_RUNTIMES),
         "rt" => choices(&["hardware"]),
         "prepareMode" => choices(config::PREPARE_MODES),
         "dsInput" => choices(&["auto", "native", "sdl"]),

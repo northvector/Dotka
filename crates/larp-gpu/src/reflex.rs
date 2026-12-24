@@ -318,9 +318,14 @@ fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) 
     }
 }
 
+/// Intel's latency library paces the frames, for XeSS or for XeSS MFG.
+fn xell_paces() -> bool {
+    crate::xefg::reserves_latency() || crate::xemfg::loaded()
+}
+
 fn effective_now() -> (u8, bool) {
     let wanted = WANTED.load(Relaxed);
-    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(),
+    effective(wanted, xell_paces(), reflex_with_xefg(),
         wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted())
 }
 
@@ -371,7 +376,7 @@ fn limit_now(wanted: u8) -> u32 {
         return 0;
     }
     let generated_each = if limit == Limit::Output
-        && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss))
+        && crate::dlssfg::running().is_some_and(|g| !g.shown_by_layer())
     {
         crate::dlssfg::generated_each()
     } else {
@@ -441,7 +446,7 @@ fn sl_sleep_policy() -> SlSleep {
 fn sl_sleep_now() -> bool {
     should_sl_sleep(
         sl_sleep_policy(),
-        matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
+        crate::dlssfg::running().is_some_and(|g| !g.shown_by_layer()),
         crate::streamline::dlss_fg_unlocker_active(),
         GIVEN_LIMIT.load(Relaxed) != 0,
     )
@@ -510,8 +515,8 @@ fn sleep_held() -> bool {
         limit: GIVEN_LIMIT.load(Relaxed) != 0,
         generating: crate::dlssfg::running().is_some(),
         dlss: crate::streamline::active() && crate::dlssfg::dlss_wanted(),
-        fsr: crate::dlssfg::fsr_wanted(),
-        xess: crate::xefg::reserves_latency(),
+        fsr: crate::dlssfg::layer_wanted(),
+        xess: xell_paces(),
     }
     .holds()
 }

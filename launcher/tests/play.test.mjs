@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { hdrSliderFields } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
 const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
@@ -38,7 +38,7 @@ function fixture(nvidia = true) {
     saveConfig: async () => { writes.push('config') },
     flushSettingWrites() { writes.push({ ...state.pendingSettingWrites }); state.pendingSettingWrites = {} },
   }
-  runInNewContext(script, state)
+  runInNewContext(script, withDlss(state))
   return state
 }
 

@@ -491,6 +491,23 @@ fn launch_and_setup_resolve_the_same_shader_pack() {
 }
 
 #[test]
+fn a_chosen_radeon_runtime_reaches_the_game() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    for (runtime, set) in [("auto", None), ("built-in", Some("built-in")), ("neuralhub", Some("neuralhub"))] {
+        config.launch.radeon_runtime = runtime.into();
+        // A full preparation takes no plugin settings.
+        for (kind, expected) in [(Kind::Play, set), (Kind::Shaders, None)] {
+            let command = action(&config, temp.path(), kind, false);
+            let value = command.get_envs().find(|(key, _)| *key == "LARP_AMD_DLSS").and_then(|(_, value)| value);
+            assert_eq!(value, expected.map(std::ffi::OsStr::new), "{runtime}");
+        }
+    }
+    config.launch.radeon_runtime = "other".into();
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -498,17 +515,22 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     config.launch.dlss_preset = "K".into();
     config.launch.rr_preset = "E".into();
     config.launch.dlss_int8 = "m-int8".into();
+    config.launch.radeon_runtime = "neuralhub".into();
     for vendor in [None, Some(0x1002), Some(0x8086)] {
         assert!(configure_for_vendor(&mut config.clone(), Kind::Profile, vendor).is_err());
         for kind in [Kind::Play, Kind::Shaders] {
             let mut effective = config.clone();
             assert!(!configure_for_vendor(&mut effective, kind, vendor).unwrap());
             assert!(!effective.launch.use_mfg_unlocker);
-            assert_eq!(effective.launch.dlss_preset, "default");
-            assert_eq!(effective.launch.rr_preset, "auto");
+            // DLSS runs on Radeon as well, with these choices.
+            let radeon = vendor == Some(0x1002);
+            assert_eq!(effective.launch.dlss_preset, if radeon { "K" } else { "default" });
+            assert_eq!(effective.launch.rr_preset, if radeon { "E" } else { "auto" });
+            assert_eq!(effective.launch.radeon_runtime, if radeon { "neuralhub" } else { "auto" });
             assert_eq!(effective.launch.dlss_int8, "off");
         }
     }
+    config.launch.radeon_runtime = "auto".into();
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let mut effective = config.clone();
         assert!(configure_for_vendor(&mut effective, kind, Some(0x10de)).unwrap());

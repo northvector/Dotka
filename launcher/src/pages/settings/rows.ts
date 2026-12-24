@@ -99,6 +99,8 @@ function fields(keys: string[], filtering = false): string {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
     // The launcher never sets the light details for a Linux runner.
     if (key === 'gpuCrashAuto' && state.boot?.platform?.profile === false) return ''
+    // Without NeuralHub there is nothing to choose between.
+    if (key === 'radeonRuntime' && !(state.hardware?.radeonDlss && state.hardware.neuralhub)) return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''

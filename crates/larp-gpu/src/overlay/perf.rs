@@ -631,7 +631,7 @@ mod sampler {
         fn now() -> Self {
             Self {
                 each: crate::dlssfg::generated_each(),
-                xess: crate::xefg::status().map(|(_, shown_each)| shown_each),
+                xess: crate::dlssfg::xess_shows(),
                 running: crate::dlssfg::running(),
             }
         }

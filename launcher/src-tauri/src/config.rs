@@ -90,6 +90,8 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub rr_preset: String,
     pub dlss_int8: String,
+    /// What runs DLSS on Radeon where NeuralHub is installed as well.
+    pub radeon_runtime: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
     /// Zero lets the runtime choose based on the available CPU threads.
@@ -199,6 +201,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             rr_preset: "auto".into(),
             dlss_int8: "off".into(),
+            radeon_runtime: "auto".into(),
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 0,
@@ -262,6 +265,7 @@ pub(crate) const RR_PRESETS: &[&str] = &["auto", "F", "E", "D", "default"];
 pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
+pub(crate) const RADEON_RUNTIMES: &[&str] = &["auto", "built-in", "neuralhub"];
 pub(crate) const PREPARE_MODES: &[&str] = &["full", "balanced", "fast"];
 pub(crate) const MIN_MEMORY_BUDGET_MB: u64 = 512;
 pub(crate) const MAX_BUDGET_MB: u64 = u64::MAX >> 20;
@@ -528,6 +532,14 @@ impl Config {
             launch.dlss_int8 = defaults.dlss_int8;
             dirty = true;
         }
+        if !RADEON_RUNTIMES.contains(&launch.radeon_runtime.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): radeon_runtime {:?} -> {:?}",
+                launch.radeon_runtime, defaults.radeon_runtime
+            );
+            launch.radeon_runtime = defaults.radeon_runtime;
+            dirty = true;
+        }
         if !PREPARE_MODES.contains(&launch.prepare_mode.as_str()) {
             eprintln!(
                 "Repaired invalid launcher config ({scope}): prepare_mode {:?} -> {:?}",
@@ -689,6 +701,10 @@ impl Config {
         ensure!(
             DLSS_INT8_MODES.contains(&options.dlss_int8.as_str()),
             "Choose a supported DLSS INT8 mode"
+        );
+        ensure!(
+            RADEON_RUNTIMES.contains(&options.radeon_runtime.as_str()),
+            "Choose a supported DLSS runtime for Radeon"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),

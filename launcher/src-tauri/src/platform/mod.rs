@@ -31,7 +31,7 @@ pub(crate) fn authorize_update() -> Reply<()> {
     }
 }
 pub(crate) fn runtime_allowed(id: &str) -> bool {
-    cfg!(windows) || id != "agility"
+    cfg!(windows) || !matches!(id, "agility" | "opennr")
 }
 
 #[derive(Serialize)]

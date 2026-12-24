@@ -451,6 +451,10 @@ fn build_for_adapter(
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
     }
+    // Not managed: one set by hand reaches the game while this is Auto.
+    if launch.radeon_runtime != "auto" {
+        child.env("LARP_AMD_DLSS", &launch.radeon_runtime);
+    }
     child
         .env("LARP_RT", LAUNCH_RT)
         .env("LARP_ULTRAWIDE", if ultrawide { "1" } else { "0" });

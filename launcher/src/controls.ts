@@ -324,6 +324,17 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'radeonRuntime',
+    label: 'DLSS runtime for Radeon',
+    description: 'Auto keeps the NeuralHub you installed. Built-in uses OpenSR, OpenRR and OpenFG.',
+    control: 'segmented',
+    choices: [
+      ['auto', 'Auto'],
+      ['built-in', 'Built-in'],
+      ['neuralhub', 'NeuralHub'],
+    ],
+  },
+  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.",
@@ -743,6 +754,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 export const advancedEngineFields: string[] = [
   'rain_fix',
   'dlssInt8',
+  'radeonRuntime',
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
@@ -969,12 +981,15 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
+    { value: '6x', label: '6×' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+    { value: 'xemfg', label: 'XeSS MFG (experimental)' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
@@ -1038,6 +1053,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-rr': 'RTX Ray Reconstruction',
   'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
+  opennr: 'DLSS for Radeon',
   fsr: 'Universal FSR',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',

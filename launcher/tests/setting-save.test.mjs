@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, statements, withDlss } from './launcher-source.mjs'
 import { launchFields, fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { bindingKeyId, shortcutConflict } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
@@ -44,7 +44,7 @@ function launcher(hardware, saved) {
       setTimeout(callback) { state.timer = callback },
     },
   }
-  script.runInContext(createContext(state))
+  script.runInContext(createContext(withDlss(state)))
   return state
 }
 
@@ -252,11 +252,11 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
   }
 })
 
-test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruction on', () => {
-  const dim = (gpu, values) =>
+test('Raw reflections can be changed only where DLSS runs, with DLSS and Ray Reconstruction on', () => {
+  const dim = (gpu, values, key = 'raw_reflections') =>
     Object.assign(launcher(gpu, values), {
       config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
-    }).getFieldDimState('raw_reflections')
+    }).getFieldDimState(key)
   for (const upscaler of ['default', 'dlss']) {
     assert.ok(!dim(nvidia, { upscaler, ray_reconstruction: 'on' })?.disabled, upscaler)
   }
@@ -271,6 +271,16 @@ test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruc
   for (const gpu of [amd, intel]) {
     assert.equal(dim(gpu, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, true)
   }
+  const radeon = { ...amd, vendorId: 0x1002, arch: 'rdna4', radeonDlss: true }
+  assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }).offHint, /Turn on .*Ray Reconstruction.* first/)
+  assert.equal(dim({ ...radeon, neuralhub: true }, { upscaler: 'dlss', ray_reconstruction: 'on' }, 'rrPreset').disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }, 'rrPreset').offHint, /one preset/)
+  assert.match(dim({ ...radeon, neuralhub: true }, { upscaler: 'dlss', ray_reconstruction: 'off' }, 'rrPreset').offHint, /Turn on .*Ray Reconstruction.* first/)
+  assert.equal(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'off' }, 'dlssPreset').disabled, false)
+  assert.match(dim(radeon, { upscaler: 'dlss', ray_reconstruction: 'on' }, 'dlssPreset').offHint, /its own preset/)
+  // Auto is FSR on a Radeon.
+  assert.match(dim(radeon, { upscaler: 'default', ray_reconstruction: 'on' }).offHint, /Turn on DLSS first/)
 })
 
 test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {
@@ -710,6 +720,53 @@ test('Neural Rendering live tuning controls expose passes, style, strength, deta
     assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
     assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
   }
+})
+
+test('experimental XeMFG offers 2x through 6x and leaving it clears unsupported rates', () => {
+  for (const gpu of [amd, intel, nvidia]) {
+    const app = launcher(gpu, { frame_generator: 'xemfg', frame_generation: '6x' })
+    for (const rate of ['2x', '3x', '4x', '5x', '6x']) {
+      assert.ok(!app.frameGenerationOptions().find(opt => opt.value === rate).disabled)
+    }
+    app.saveTitleSetting('frame_generator', 'dlss')
+    assert.equal(app.settingValue('frame_generation'), '2x')
+    assert.equal(app.frameGenerationOptions().find(opt => opt.value === '6x').disabled, true)
+  }
+})
+
+test('Radeon offers DLSS and Ray Reconstruction, and 4x with NeuralHub only', () => {
+  const radeon = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
+  const app = (saved, hardware = { ...radeon, radeonDlss: true, neuralhub: true }, radeonRuntime = 'auto') => {
+    const state = launcher(hardware, saved)
+    state.config = { launch: { dlssInt8: 'off', radeonRuntime } }
+    return state
+  }
+  const four = state => !state.frameGenerationOptions().find(opt => opt.value === '4x').disabled
+  const on = app({ upscaler: 'dlss', frame_generator: 'dlss', frame_generation: '4x' })
+  assert.equal(on.settingValue('frame_generator'), 'dlss')
+  assert.ok(four(on))
+  assert.equal(on.selectedFrameGenProvider(), 'native')
+  for (const key of ['dlssPreset', 'ray_reconstruction']) {
+    assert.equal(on.getFieldDimState(key).disabled, false, key)
+    assert.match(app({}).getFieldDimState(key).offHint, /Turn on/)
+    assert.match(app({ upscaler: 'dlss' }, radeon).getFieldDimState(key).offHint, /RTX/)
+  }
+  // These stay with RTX cards.
+  for (const key of ['dlssInt8', 'useMfgUnlocker', 'frame_warp', 'neural_rendering']) assert.ok(on.getFieldDimState(key).disabled, key)
+  // The built-in runtimes generate one frame, and Ray Reconstruction has one preset there.
+  const saved = { upscaler: 'dlss', ray_reconstruction: 'on', frame_generator: 'dlss', frame_generation: '2x' }
+  for (const builtIn of [app(saved, { ...radeon, radeonDlss: true }), app(saved, undefined, 'built-in')]) {
+    assert.equal(builtIn.selectedFrameGenProvider(), 'native')
+    assert.ok(!four(builtIn))
+    assert.equal(builtIn.getFieldDimState('ray_reconstruction').disabled, false)
+    assert.match(builtIn.getFieldDimState('rrPreset').offHint, /one preset/)
+  }
+  assert.equal(app(saved).getFieldDimState('rrPreset').disabled, false)
+  // Auto is still FSR, and an imported DLSS choice on a Radeon without it is Auto.
+  assert.ok(!four(app({ frame_generation: '2x' })))
+  assert.equal(app({ frame_generator: 'dlss' }, radeon).settingValue('frame_generator'), 'default')
+  // The rate can be chosen before frame generation is on.
+  assert.ok(four(app({ frame_generator: 'dlss' })))
 })
 
 test('Allow tearing shows the VSync precedence instead of rewriting either choice (#4933)', () => {

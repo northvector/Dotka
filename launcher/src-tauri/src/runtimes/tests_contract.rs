@@ -32,6 +32,12 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
         ),
         (
+            "opennr",
+            "opennr",
+            "folder",
+            "OpenSrRuntime.dll OpenNrRrRuntime.dll OpenFgRuntime.dll",
+        ),
+        (
             "xess",
             "xess",
             "pinned",
@@ -72,6 +78,10 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
                 assert!(valid_hash(pin), "{id}");
                 (url, "pinned")
             }
+            Source::Folder { archives } => {
+                assert!(archives.iter().all(|(url, pin)| url.starts_with("https://") && valid_hash(pin)), "{id}");
+                (archives[0].0, "folder")
+            }
         };
         assert!(url.starts_with("https://"));
         assert_eq!(source, policy, "{id}");
@@ -83,6 +93,116 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
     for id in ["", "all", "SDL", "sdl ", "../sdl", "unknown"] {
         assert!(lookup(id).is_err(), "{id}");
     }
+}
+
+fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn sha(bytes: &[u8]) -> &'static str {
+    hash(bytes, MAX_DOWNLOAD).unwrap().leak()
+}
+
+fn folder_package(archives: &[Vec<u8>]) -> Package {
+    let archives: Vec<_> = archives.iter().map(|bytes| ("https://example.test/a.zip", sha(bytes))).collect();
+    Package {
+        id: "opennr",
+        title: "Fixture",
+        detail: "",
+        folder: "opennr",
+        source: Source::Folder { archives: archives.leak() },
+        members: vec![Member::new("a.dll", "a.dll", sha(b"library"))].leak(),
+    }
+}
+
+fn cursors(archives: &[Vec<u8>]) -> Vec<std::io::Cursor<Vec<u8>>> {
+    archives.iter().cloned().map(std::io::Cursor::new).collect()
+}
+
+#[test]
+fn a_folder_package_is_replaced_whole_and_repaired_when_a_file_goes_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let archives = [zipped(&[("a.dll", "library"), ("kernels/1.bin", "one")]), zipped(&[("kernels/2.bin", "two")])];
+    let package = folder_package(&archives);
+    let install = || commit_folder(root, &package, stage_folder(cursors(&archives), root, &package).unwrap(), None).unwrap();
+    let entries = || fs::read_dir(root).unwrap().count();
+    let state = || to_value(status(root, &package).status).unwrap();
+
+    // A folder of the player's own is moved aside, never deleted.
+    fs::create_dir(root.join("opennr")).unwrap();
+    fs::write(root.join("opennr/mine.txt"), "mine").unwrap();
+    assert_eq!(state(), "Missing");
+    install();
+    assert_eq!(state(), "Verified");
+    assert!(!root.join("opennr/mine.txt").exists());
+    assert_eq!(entries(), 2);
+
+    fs::remove_file(root.join("opennr/kernels/2.bin")).unwrap();
+    assert_eq!(status(root, &package).missing, [CONTENTS]);
+    assert_eq!(state(), "Missing");
+    install();
+    assert_eq!(fs::read_to_string(root.join("opennr/kernels/2.bin")).unwrap(), "two");
+    // One of ours leaves nothing behind.
+    assert_eq!((entries(), state()), (2, json!("Verified")));
+
+    fs::write(root.join("opennr/kernels/1.bin"), "changed").unwrap();
+    assert_eq!((status(root, &package).mismatched, state()), (vec![CONTENTS], json!("Installed")));
+    // Another release's files are whole, but not these.
+    install();
+    assert_eq!(to_value(status(root, &folder_package(&archives[..1])).status).unwrap(), "Installed");
+
+    let batch = InstallBatch::new(false);
+    let staged = stage_folder(cursors(&archives), root, &package).unwrap();
+    batch.cancel();
+    assert!(commit_folder(root, &package, staged, Some(&batch)).unwrap_err().is::<InstallCancelled>());
+    assert_eq!((entries(), state()), (2, json!("Verified")));
+}
+
+#[test]
+fn a_folder_package_takes_only_its_own_archives_and_paths_inside_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let good = zipped(&[("a.dll", "library")]);
+    let package = folder_package(std::slice::from_ref(&good));
+    for (archives, why) in [
+        (vec![], "needs 1 archives"),
+        (vec![zipped(&[("a.dll", "other")])], "SHA-256 mismatch"),
+    ] {
+        let error = stage_folder(cursors(&archives), root, &package).unwrap_err();
+        assert!(error.to_string().contains(why), "{error:#}");
+    }
+    for (files, why) in [
+        (vec![("a.dll", "library"), ("../out.txt", "")], "Unsafe path"),
+        (vec![("a.dll", "other")], "SHA-256 mismatch"),
+        (vec![("b.dll", "")], "Finding a.dll"),
+    ] {
+        let archives = [zipped(&files)];
+        let error = stage_folder(cursors(&archives), root, &folder_package(&archives)).unwrap_err();
+        assert!(error.to_string().contains(why), "{error:#}");
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+/// The archives of the catalog, from a folder with them under the names they are published with.
+#[test]
+#[ignore = "requires the published archives in OPENNR_ARCHIVES"]
+fn the_published_archives_make_a_whole_folder() {
+    let from = PathBuf::from(std::env::var_os("OPENNR_ARCHIVES").unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let package = PACKAGES.iter().find(|package| package.id == "opennr").unwrap();
+    let Source::Folder { archives } = package.source else { panic!() };
+    let files = archives.iter().map(|(url, _)| File::open(from.join(url.rsplit('/').next().unwrap())).unwrap()).collect();
+    let staged = stage_folder(files, temp.path(), package).unwrap();
+    commit_folder(temp.path(), package, staged, None).unwrap();
+    let started = Instant::now();
+    assert_eq!(to_value(status(temp.path(), package).status).unwrap(), "Verified");
+    eprintln!("checked in {:?}", started.elapsed());
 }
 
 #[cfg(windows)]

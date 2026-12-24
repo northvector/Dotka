@@ -43,6 +43,46 @@ function Test-RuntimeArray {
     if (Get-VerificationError $file $hash) { throw 'A matching SHA-256 was rejected.' }
     if ((Get-VerificationError $file ('0' * 64)) -notmatch $hash) { throw 'SHA-256 mismatch was not reported.' }
 
+    # A folder package is whole, goes in as one and keeps what it did not make.
+    Add-Type -AssemblyName System.IO.Compression
+    function New-Archive([string]$Name, [string[]]$Entries) {
+        $path = Join-Path $fixture $Name
+        $zip = [IO.Compression.ZipFile]::Open($path, 'Create')
+        foreach ($entry in $Entries) {
+            $writer = New-Object IO.StreamWriter ($zip.CreateEntry($entry).Open())
+            $writer.Write('abc')
+            $writer.Dispose()
+        }
+        $zip.Dispose()
+        $sha = (Get-VerificationError $path ('0' * 64)) -replace '^SHA-256 is (\w+),.*', '$1'
+        @{ Uri = $Name; Sha256 = $sha; Path = $path }
+    }
+    $archives = @((New-Archive 'one.zip' 'a.dll', 'kernels/1.bin'), (New-Archive 'two.zip' 'kernels/2.bin'))
+    $place = Join-Path $fixture 'opennr'
+    foreach ($round in 1, 2) {
+        if ($round -eq 1) {
+            [void][IO.Directory]::CreateDirectory($place)
+            [IO.File]::WriteAllText((Join-Path $place 'mine.txt'), 'mine')
+        } else {
+            [IO.File]::Delete((Join-Path $place 'kernels/2.bin'))
+        }
+        if (Test-FolderContents $place $archives) { throw 'An incomplete folder was accepted.' }
+        $next = Join-Path $fixture 'next'
+        Expand-RuntimeFolder @($archives | ForEach-Object { $_.Path }) $archives $next
+        Install-RuntimeFolder $next $place
+        if (-not (Test-FolderContents $place $archives)) { throw 'A whole folder was rejected.' }
+        $kept = @([IO.Directory]::GetFiles($fixture, 'mine.txt', 'AllDirectories'))
+        $old = @([IO.Directory]::GetDirectories($fixture, 'opennr-old-*'))
+        if ($kept.Count -ne 1 -or $old.Count -ne 1) { throw 'The folder that was there was not kept once.' }
+    }
+    $bad = New-Archive 'bad.zip' '../out.txt'
+    try {
+        Expand-RuntimeFolder @($bad.Path) @($bad) (Join-Path $fixture 'bad')
+        throw 'A path outside the folder was accepted.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Unsafe path') { throw }
+    }
+
     # Keep the trust and publisher checks offline, including a misleading CN prefix.
     function Get-AuthenticodeSignature { $result }
     $result = @{ Status = 'Valid'; SignerCertificate = @{ Subject = 'CN=Example Corp, O=Example Corp' } }

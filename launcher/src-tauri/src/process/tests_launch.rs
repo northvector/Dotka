@@ -725,7 +725,7 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
         (&[(KIND, "3")], "dlss", "off", None),
         (&[(KIND, "3"), (XESS, "0")], "dlss", "2x", None),
         // Invalid generator numbers leave the saved choice in place.
-        (&[(KIND, "4")], "xess", "2x", Some(2)),
+        (&[(KIND, "5")], "xess", "2x", Some(2)),
         (&[(KIND, "0")], "xess", "2x", Some(2)),
     ];
     for &(env, generator, multiplier, xess) in cases {
@@ -859,6 +859,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 
 /// These overrides pass through unless the user explicitly selects a mode.
 const OPTIONAL_OVERRIDES: &[&str] = &[
+    "LARP_AMD_DLSS",
     "LARP_AUDIO_BUFFER_MS",
     "LARP_AUDIO_MMCSS",
     "LARP_D3D12_DRED",
@@ -1150,4 +1151,21 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         ps_single_quote("\u{2018}a\u{201A}b\u{201B}"),
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
+}
+
+#[test]
+fn xess_mfg_gets_the_unlocker_on_every_gpu() {
+    let launch = config::LaunchOptions { dlss_int8: "m-int8".into(), use_mfg_unlocker: false, ..Default::default() };
+    for (rate, runtime) in [("off", DlssFg::NoPlugin), ("2x", DlssFg::Unlocker), ("6x", DlssFg::Unlocker)] {
+        let saved = Values::from([
+            ("frame_generator".to_owned(), "xemfg".to_owned()),
+            ("frame_generation".to_owned(), rate.to_owned()),
+        ]);
+        for arch in [None, Some("turing"), Some("blackwell")] {
+            let choice = FrameGenChoice::resolve(|_| None, &saved);
+            assert!(!choice.starts_dlss());
+            // Streamline is not part of it.
+            assert!(dlss_fg_runtime(&launch, false, choice, || arch.map(str::to_owned)) == runtime, "{rate} {arch:?}");
+        }
+    }
 }

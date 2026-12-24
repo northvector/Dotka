@@ -60,8 +60,14 @@ pub(super) fn configure_for_vendor(
     if !nvidia {
         config.launch.use_mfg_unlocker = false;
         config.launch.dlss_int8 = "off".into();
-        config.launch.dlss_preset = DEFAULT.into();
-        config.launch.rr_preset = "auto".into();
+    }
+    // The presets are DLSS's on Radeon too.
+    if vendor_id != Some(0x1002) {
+        config.launch.radeon_runtime = "auto".into();
+        if !nvidia {
+            config.launch.dlss_preset = DEFAULT.into();
+            config.launch.rr_preset = "auto".into();
+        }
     }
     Ok(nvidia)
 }

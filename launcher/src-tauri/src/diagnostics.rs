@@ -406,6 +406,7 @@ fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_j
     let serde_json::Value::Object(values) = serde_json::json!({
         "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
         "dlssPreset": opt.dlss_preset, "rrPreset": opt.rr_preset, "dlssInt8": opt.dlss_int8,
+        "radeonRuntime": opt.radeon_runtime,
         "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,
         "disableNativeMods": opt.disable_native_mods, "prepareMode": opt.prepare_mode,
         "lazyPipelines": opt.lazy_pipelines, "gpuCrashDiagnostics": opt.gpu_crash_diagnostics,

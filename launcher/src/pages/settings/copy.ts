@@ -57,7 +57,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   frame_generator: {
     label: 'Frame generation type',
     description:
-      'Which technology generates the frames. DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.',
+      'Which technology generates the frames. DLSS needs an RTX GPU. FSR and XeSS run on most GPUs. Experimental XeSS MFG supports up to 6× with MFG Unlocker and compatible XeSS runtimes. Restart required.',
   },
   useMfgUnlocker: {
     label: 'Unlock frame generation',
@@ -323,6 +323,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description:
       'Runs DLSS faster on RTX 20 and 30 series, and enables DLSS Frame Generation there without the unlocker. Performance gains more speed, with a small loss in image quality.',
     impact: { GPU: 2 },
+  },
+  radeonRuntime: {
+    label: 'DLSS runtime for Radeon',
+    description: 'Auto keeps the NeuralHub you installed. Built-in uses OpenSR, OpenRR and OpenFG.',
   },
   upscaler_sharpener: {
     label: 'Sharpening filter',

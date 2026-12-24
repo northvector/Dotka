@@ -483,8 +483,8 @@ impl Config {
         let output = crate::dlss::output_size()?;
         let preset = crate::dlss::active_preset();
         let mut settings = crate::cardmem::vram_settings(output).unwrap_or_default();
-        let fg = if let Some((_, each)) = crate::xefg::status() {
-            settings.frame_generator = "xess".into();
+        let fg = if let Some(each) = crate::dlssfg::xess_shows() {
+            settings.frame_generator = if crate::xemfg::loaded() { "xemfg" } else { "xess" }.into();
             each
         } else {
             if let Some(generator) = crate::dlssfg::running() {
@@ -529,6 +529,7 @@ impl Config {
             nvidia: !uncompacted,
             amd: uncompacted,
             nvidia_wine: crate::vendor::policy().limit_pager_budget,
+            radeon_dlss: crate::ngx_amd::active() || crate::opennr::active(),
         };
         model.costs(&s, budget, adapter).total()
     }
@@ -1179,7 +1180,7 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         cap: Some(FRAME_CAP.load(Ordering::Relaxed)).filter(|&c| c > 0),
         neural_rendering: crate::dlss::nr::asked(),
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
-        frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
+        frame_generation: crate::dlssfg::generated_each() > 0 || crate::dlssfg::xess_shows().is_some(),
         upscaling: crate::dlss::on(),
     }
 }

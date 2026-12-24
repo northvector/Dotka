@@ -444,6 +444,9 @@ pub(crate) fn init(device: &ID3D12Device) {
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
+        if crate::xemfg::requested() {
+            return; // It loads its own copy.
+        }
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
@@ -551,6 +554,10 @@ pub(crate) fn load_dlss_int8() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(value) = std::env::var_os("LARP_DLSS_INT8") else { return };
+        if crate::xemfg::requested() {
+            tracing::info!("DLSS INT8: not loaded; XeSS MFG uses the MFG Unlocker, and the two crash together");
+            return;
+        }
         let (sr_mode, rr_mode) = match value.to_str().ok_or(()).and_then(dlss_int8_modes) {
             Ok(Some(modes)) => modes,
             Ok(None) => return,
@@ -601,7 +608,7 @@ pub(crate) fn load_dlss_int8() {
 }
 
 /// The folder of Streamline's files.
-fn folder() -> Option<std::path::PathBuf> {
+pub(crate) fn folder() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }

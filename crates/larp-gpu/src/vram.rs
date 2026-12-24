@@ -155,6 +155,8 @@ pub(crate) struct Adapter {
     pub nvidia: bool,
     pub amd: bool,
     pub nvidia_wine: bool,
+    /// NeuralHub runs DLSS on this Radeon (`ngx_amd.rs`).
+    pub radeon_dlss: bool,
 }
 
 #[derive(Debug, Default)]
@@ -242,7 +244,11 @@ impl Model {
         let tier = usize::from(budget >= self.split);
         let x = s.console == "series-x";
         let enabled = s.upscaler != "off";
-        let dlss = nvidia && matches!(s.upscaler.as_str(), "default" | "dlss");
+        // Auto is FSR on Radeon, but DLSS frames bring the upscaler with them.
+        let dlss_frames = s.frame_generator == "dlss"
+            && !matches!(s.frame_generation.as_str(), "default" | "off" | "1x");
+        let dlss = (nvidia && matches!(s.upscaler.as_str(), "default" | "dlss"))
+            || (adapter.radeon_dlss && (s.upscaler == "dlss" || (enabled && dlss_frames)));
         // Match dlss::native_allowed and the launcher's allowsNative without
         // changing the saved settings used to identify observations.
         let native_allowed = s.console != "series-s"
@@ -350,14 +356,17 @@ impl Model {
             }
         }
         // An imported DLSS preference resolves to Auto (FSR) at most 2x.
-        let imported_dlss = !nvidia && s.frame_generator == "dlss";
-        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess");
+        let imported_dlss = !nvidia && !dlss && s.frame_generator == "dlss";
+        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess" | "xemfg");
         if enabled
-            && let Some(i) = ["2x", "3x", "4x"]
+            && let Some(i) = ["2x", "3x", "4x", "5x", "6x"]
                 .iter()
                 .position(|&mode| mode == s.frame_generation)
         {
-            c.fg = self.fg[if imported_dlss { 0 } else { i }]
+            let i = if imported_dlss { 0 } else { i };
+            // Extrapolated past 4x, as in the launcher's budget.ts, until those are measured.
+            let generated = self.fg.get(i).copied().unwrap_or_else(|| (self.fg[2] * (i as i64 + 1) + 2) / 3);
+            c.fg = generated
                 + extra
                 + if alternate {
                     self.alternate_generator

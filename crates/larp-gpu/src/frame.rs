@@ -782,7 +782,7 @@ pub(crate) extern "system" fn wait(
         let interval = timer.interval;
         let generating = kind == FLIP && generation_owns_flip(
             crate::dlssfg::generator_effective(),
-            crate::xefg::presents(),
+            crate::dlssfg::xess_presents(),
             crate::dlssfg::OBSERVED.generating(),
         );
         let hold_ns = if kind == FLIP && !generating && !adaptive_holding() {
@@ -793,14 +793,14 @@ pub(crate) extern "system" fn wait(
         let interval_us = interval.as_micros() as u32;
         INTERVAL_US.store(interval_us, Ordering::Relaxed);
         let period = timer.event_interval(kind, previous, hold_ns);
-        // Only direct base presents come back through Host::present. FSR
-        // owns both picture deadlines on its own path.
+        // Only direct base presents come back through Host::present. FSR,
+        // and DLSS without Streamline, own both picture deadlines on its own path.
         // A poll belongs to neither stage. Leave the preceding blocking
         // flip's gate intact until Present consumes it.
         let reserve = if kind == FLIP && limit >= interval {
             cadence::GATE_ARMED.store(false, Ordering::Relaxed);
-            let fsr = generating && (crate::dlssfg::fsr_wanted()
-                || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr));
+            let fsr = generating && (crate::dlssfg::layer_wanted()
+                || crate::dlssfg::running().is_some_and(crate::dlssfg::Generator::shown_by_layer));
             let direct = gate_enabled && hold_ns == 0 && !fsr;
             timer.cadence.begin(now, interval, direct, crate::dlssfg::generated_each())
                 // While occluded keep the whole wait at the flip. Still

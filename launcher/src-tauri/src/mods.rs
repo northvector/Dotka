@@ -180,6 +180,7 @@ fn runtime_folder(name: &str) -> bool {
         "d3d12"
             | "dlss"
             | "dlss-int8"
+            | "opennr"
             | "fsr"
             | "mfg"
             | "streamline"

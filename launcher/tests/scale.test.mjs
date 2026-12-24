@@ -50,7 +50,7 @@ test('header keeps the official domain visible until only icons fit and restores
   const classes = new Set()
   let available = 380
   const nav = {
-    getBoundingClientRect: () => ({ width: available + (classes.has('support-icons') ? 100 : 0) }),
+    getBoundingClientRect: () => ({ width: available + (classes.has('support-icons') ? 100 : 0) + (classes.has('icon-links') ? 40 : 0) }),
     querySelectorAll: () => [
       { getBoundingClientRect: () => ({ left: 0, right: 80 }) },
       { getBoundingClientRect: () => ({ left: 220, right: classes.has('compact-links') ? 290 : 360 }) },
@@ -67,6 +67,7 @@ test('header keeps the official domain visible until only icons fit and restores
     [300, ['compact-links']],
     [260, ['compact-links', 'support-icons']],
     [190, ['compact-links', 'support-icons', 'icon-links']],
+    [150, ['compact-links', 'support-icons', 'icon-links', 'small-brand']],
     [380, []],
   ]) {
     available = width

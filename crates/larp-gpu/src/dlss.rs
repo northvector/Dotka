@@ -130,7 +130,68 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+    resolve_upscaler(on_radeon(ASKED_UPSCALER.load(Relaxed), &crate::ngx_amd::state(), ready(DLSS)), ready)
+}
+
+/// DLSS was chosen before the start, for upscaling or for frame generation,
+/// rather than left to the default. A Radeon loads [`crate::ngx_amd`] for it.
+pub(crate) fn chosen_at_start() -> bool {
+    wanted() && chosen(ASKED_UPSCALER.load(Relaxed), crate::dlssfg::dlss_chosen())
+}
+
+fn chosen(upscaler: u32, frames: bool) -> bool {
+    upscaler == DLSS || (frames && upscaler != OWN)
+}
+
+/// What `requested` can be on a Radeon. NeuralHub also answers FSR's and XeSS's
+/// calls, so with it loaded DLSS stays until the next start. What VODKA brings
+/// itself does not. Without either DLSS waits for a start, and the default answers.
+fn on_radeon(requested: u32, state: &crate::ngx_amd::State, dlss: bool) -> u32 {
+    use crate::ngx_amd::State;
+    match (requested, state) {
+        (FSR | XESS, State::Active) if dlss => DLSS,
+        (DLSS, State::NotInstalled | State::NotLoaded | State::Failed(_) | State::Active | State::BuiltIn) if !dlss => DEFAULT,
+        _ => requested,
+    }
+}
+
+#[test]
+fn a_radeon_keeps_the_upscaler_it_started_with() {
+    use crate::ngx_amd::State;
+    let failed = State::Failed(String::new());
+    for (requested, state, taken) in [
+        (FSR, State::Active, DLSS),
+        (XESS, State::Active, DLSS),
+        (DLSS, State::Active, DLSS),
+        (OWN, State::Active, OWN),
+        (DLSS, State::NotLoaded, DEFAULT),
+        (DLSS, State::NotInstalled, DEFAULT),
+        (DLSS, failed, DEFAULT),
+        (FSR, State::NotLoaded, FSR),
+        // VODKA's own runtimes leave the others alone.
+        (FSR, State::BuiltIn, FSR),
+        (XESS, State::BuiltIn, XESS),
+        (DLSS, State::BuiltIn, DLSS),
+        // Not a Radeon: nothing changes.
+        (DLSS, State::NotRadeon, DLSS),
+        (FSR, State::NotRadeon, FSR),
+    ] {
+        let dlss = matches!(state, State::Active | State::BuiltIn | State::NotRadeon);
+        assert_eq!(on_radeon(requested, &state, dlss), taken, "{requested} {state:?}");
+    }
+    // Loaded, but it has no DLSS for this card.
+    assert_eq!(on_radeon(DLSS, &State::Active, false), DEFAULT);
+    assert_eq!(on_radeon(FSR, &State::Active, false), FSR);
+    assert_eq!(on_radeon(DLSS, &State::BuiltIn, false), DEFAULT);
+}
+
+#[test]
+fn a_radeon_loads_dlss_only_when_it_was_chosen() {
+    assert!(chosen(DLSS, false));
+    // Frame generation needs an upscaler, and brings DLSS's with it.
+    assert!(chosen(DEFAULT, true) && chosen(FSR, true));
+    assert!(!chosen(OWN, true));
+    assert!(!chosen(DEFAULT, false) && !chosen(FSR, false) && !chosen(XESS, false));
 }
 
 /// Whether the next frame reset will use an external temporal upscaler.
@@ -356,6 +417,9 @@ pub fn status() -> String {
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
+    }
+    if matches!(asked, FSR | XESS) && crate::ngx_amd::active() && ready(DLSS) {
+        said.push(format!("On Radeon, restart the game to change from DLSS to {}.", name(asked)));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
@@ -806,6 +870,9 @@ pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
 /// Loads NGX's core: from the registry's folders, else by name.
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if let Some(module) = crate::ngx_amd::module() {
+        return Ok((module, "NeuralHub's".to_owned()));
+    }
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
@@ -841,7 +908,7 @@ unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
 
 /// Which layout the core's parameter maps have: an integer and a float set
 /// and read back on a map of its own. None if neither layout reads them.
-fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
+pub(crate) fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     for layout in LAYOUTS {
         let mut params = std::ptr::null_mut();
         // SAFETY: the core's export; it writes the map's pointer.
@@ -880,7 +947,7 @@ pub(crate) fn driver_version() -> Option<u32> {
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), if any.
-fn asked_preset(value: Option<&str>) -> Option<u32> {
+pub(crate) fn asked_preset(value: Option<&str>) -> Option<u32> {
     let value = value?.trim();
     // NGX 310.9.16 removed A–D, deprecated E/F and reserves G–I and N/O.
     match value.to_ascii_uppercase().as_str() {
@@ -942,17 +1009,22 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {
-        return Err("DLSS requires an NVIDIA adapter".to_owned());
+    if !crate::vendor::nvidia()
+        && let Some(why) = crate::ngx_amd::missing()
+    {
+        return Err(why);
     }
-    let (module, core) = load_core()?;
-    let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
-    let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
-    let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
-    let destroy = export(module, c"NVSDK_NGX_D3D12_DestroyParameters")?;
-    let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
-    let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
-    let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    // On a Radeon VODKA's own runtimes answer in place of a core.
+    let built_in = crate::opennr::active();
+    let (module, core) = if built_in { (0, "OpenNR's".to_owned()) } else { load_core()? };
+    let export = |name| if built_in { crate::opennr::ngx::function(name) } else { export(module, name) };
+    let init = export(c"NVSDK_NGX_D3D12_Init_ProjectID")?;
+    let get_capability = export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
+    let allocate = export(c"NVSDK_NGX_D3D12_AllocateParameters")?;
+    let destroy = export(c"NVSDK_NGX_D3D12_DestroyParameters")?;
+    let create = export(c"NVSDK_NGX_D3D12_CreateFeature")?;
+    let evaluate = export(c"NVSDK_NGX_D3D12_EvaluateFeature")?;
+    let release = export(c"NVSDK_NGX_D3D12_ReleaseFeature")?;
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
     let (init, get_capability, allocate, destroy, create, evaluate, release): (
         InitProjectId,
@@ -2269,7 +2341,7 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_eval_common(
+pub(crate) fn set_eval_common(
     map: &Map,
     color: *mut c_void,
     out: *mut c_void,
@@ -2835,7 +2907,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         if let Some(mut guides) = guides {
             let rr = request.for_rr(guides.packed);
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, rr);
-            if let Some(feature) = feature {
+            if feature.as_ref().is_some_and(|f| crate::opennr::building(f.handle)) {
+                // Super Resolution answers below meanwhile.
+                if made || guides.converted {
+                    state.after_foreign(list);
+                }
+            } else if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let mut wtv = guides.view.map(|v| v.world_to_view);
@@ -2925,6 +3002,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 };
                 state.after_foreign(list);
                 let history = feature.history.clone();
+                crate::opennr::hold_recorded(list);
                 list.hold(Box::new(feature));
                 guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();

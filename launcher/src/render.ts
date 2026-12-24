@@ -28,7 +28,7 @@ import {
 } from './controls'
 import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
-import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
+import { builtInDlss, frameGenProvider, launchHook, providers, radeonDlss, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -44,6 +44,7 @@ const TITLE_CASE: Values = {
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
+  xemfg: 'XeSS MFG (experimental)',
   rcas: 'RCAS',
   cas: 'CAS',
   usb: 'USB',
@@ -62,6 +63,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -140,6 +143,18 @@ function neuralRenderingGpu(gpu: string): boolean {
     || /^PRO (?:500|1000|2000|3000|4000|4500|5000(?: (?:48|72)GB)?|6000) Blackwell(?: Generation)?$/i.test(model)
 }
 
+function isDlssGpu(): boolean {
+  return isNvidiaGpu() || radeonDlss(state.hardware)
+}
+
+function activeProviders(generation = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
+  return providers(state.hardware, settingValue('upscaler'), generator, generation)
+}
+
+function selectedBuiltInDlss(): boolean {
+  return radeonDlss(state.hardware) && builtInDlss(state.hardware, state.config.launch.radeonRuntime)
+}
+
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
@@ -151,18 +166,26 @@ function selectedRuntimes() {
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
     customUnlocker: !!state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'),
+    radeonRuntime: state.config.launch.radeonRuntime,
   }, state.boot?.platform?.agility)
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  // As it will be once frame generation is on.
+  const generator = activeProviders('2x').generator
+  const fsrOnly2x = generator === 'fsr'
+  const builtInOnly2x = generator === 'dlss' && selectedBuiltInDlss()
+  const options = segmentedTitleControls.frame_generation.map(opt =>
+    gen !== 'xemfg' && ['5x', '6x'].includes(opt.value)
+      ? { ...opt, disabled: true, title: 'Requires experimental XeSS MFG.' } : opt)
+  if (!xessNonIntel && !fsrOnly2x && !builtInOnly2x) return options
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
+    : builtInOnly2x ? 'Built-in DLSS Frame Generation on Radeon supports 2× only.'
     : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
+  return options.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
 }
@@ -188,7 +211,7 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
   const pins = state.config?.linux?.pins
   const value = pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
   // Imported NVIDIA profiles use Auto (FSR) on known non-NVIDIA GPUs. Keep the INI intact for Undo and reset.
-  if (source === 'effective' && key === 'frame_generator' && value === 'dlss' && !!state.hardware && !isNvidiaGpu()) return 'default'
+  if (source === 'effective' && key === 'frame_generator' && value === 'dlss' && !!state.hardware && !isDlssGpu()) return 'default'
   return value
 }
 
@@ -214,6 +237,9 @@ function isFieldModified(key: string): boolean {
 
 function selectedFrameGenProvider(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const int8 = state.config.launch.dlssInt8
+  if (radeonDlss(state.hardware)) {
+    return ['2x', '3x', '4x'].includes(multiplier) && activeProviders(multiplier, generator).generator === 'dlss' ? 'native' : 'none'
+  }
   return frameGenProvider(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
@@ -359,6 +385,20 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+    const shared = ['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections'].includes(key)
+    if (shared && radeonDlss(state.hardware)) {
+      if (activeProviders().upscaler !== 'dlss') return { disabled: true, offHint: t('Turn on {0} first.', 'DLSS') }
+      const rr = settingValue('ray_reconstruction') === 'on'
+      if (key === 'rrPreset' && selectedBuiltInDlss()) {
+        return { disabled: true, offHint: t('Built-in Ray Reconstruction on Radeon has one preset.') }
+      }
+      if (key === 'dlssPreset' && rr) {
+        return { disabled: true, offHint: t('Ray Reconstruction uses its own preset. Your SR choice is saved.') }
+      }
+      return ['rrPreset', 'raw_reflections'].includes(key) && !rr
+        ? { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
+        : { disabled: false }
+    }
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -434,12 +474,13 @@ function renderSegmentedHtml(
   disabled = false,
 ): string {
   const label = kind === 'setting' ? state.definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
-  if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
+  if (!isDlssGpu() && (key === 'upscaler' || key === 'frame_generator')) {
     options = options.filter(option => option.value !== 'dlss')
     if (key === 'upscaler' && current === 'dlss') current = 'default'
   }
   if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) current = '2x'
-  if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
+  if (key === 'upscaler_sharpener'
+    && (settingValue('upscaler') === 'fsr' || (!isNvidiaGpu() && activeProviders().upscaler !== 'dlss'))) {
     // FSR uses its built-in RCAS for saved DLSS CAS profiles.
     options = options.filter(option => option.value !== 'cas')
     if (current === 'cas') current = 'default'
@@ -576,7 +617,7 @@ function isSeriesS(): boolean {
 
 function nativeAvailable(): boolean {
   const { console: profile, resolution, ultrawide } = state.config.launch
-  return allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), state.hardware, ultrawide)
+  return allowsNative(profile, resolution, activeProviders().upscaler, isDlssGpu(), state.hardware, ultrawide)
 }
 
 // Keep a saved Native preference when changing profile or resolution. Display
@@ -597,9 +638,9 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = displayChoice('upscaler_mode')
   const { console: profile, resolution, ultrawide } = state.config.launch
-  const backend = settingValue('upscaler')
+  const backend = activeProviders().upscaler
   const opts = ['default', ...choices].map(mode => {
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware, ultrawide)
+    const size = renderDimensions(profile, resolution, mode, backend, isDlssGpu(), state.hardware, ultrawide)
     const label = mode === 'default' && size
       ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile))) : formatChoiceLabel(mode)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
@@ -908,6 +949,7 @@ export {
   baseName,
   compactGpuName,
   displayChoice,
+  activeProviders,
   dlssFgStackState,
   el,
   focusPath,
@@ -922,6 +964,7 @@ export {
   isBusyProcess,
   isFieldModified,
   isIntelGpu,
+  isDlssGpu,
   isNvidiaGpu,
   isLaunchModified,
   isTitleModified,
@@ -940,6 +983,7 @@ export {
   renderUpscalerModeSelectHtml,
   replaceContent,
   runtimeNote,
+  selectedBuiltInDlss,
   selectedFrameGenProvider,
   selectedRuntimes,
   shaderFolderIssue,

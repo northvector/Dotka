@@ -189,6 +189,8 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
 
 fn empty_hardware() -> Hardware {
     Hardware {
+        radeon_dlss: false,
+        neuralhub: false,
         arch: "unknown".into(),
         gpu: None,
         vendor_id: None,

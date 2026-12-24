@@ -48,6 +48,7 @@ export interface LaunchOptions {
   dlssPreset: string
   rrPreset: string
   dlssInt8: string
+  radeonRuntime: 'auto' | 'built-in' | 'neuralhub'
   rt: string
   mipBias: number | null
   subrenderWorkers: number
@@ -211,6 +212,10 @@ export interface Hardware {
   vramBytes: number | null
   driverVersion?: string
   additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
+  /** DLSS runs on this Radeon, through the launcher's runtimes or NeuralHub. */
+  radeonDlss?: boolean
+  /** NeuralHub is installed as well. */
+  neuralhub?: boolean
   logicalCores: number
   os: string
 }

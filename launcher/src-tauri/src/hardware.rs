@@ -30,9 +30,30 @@ pub struct Hardware {
     pub driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
+    /// DLSS runs on this Radeon, through the runtimes the launcher installs or NeuralHub.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub radeon_dlss: bool,
+    /// NeuralHub is installed as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub neuralhub: bool,
     /// Installed memory modules from SMBIOS; empty when unavailable.
     #[serde(skip)]
     pub(crate) memory_modules: Vec<crate::memory::MemoryModule>,
+}
+
+/// There is no DLSS for RDNA 2 yet. Keep in step with `vendor::radeon_dlss`.
+pub(crate) fn radeon_dlss(arch: &str) -> bool {
+    matches!(arch, "rdna3" | "rdna4")
+}
+
+#[test]
+fn dlss_on_radeon_needs_a_supported_card() {
+    for arch in ["rdna3", "rdna4"] {
+        assert!(radeon_dlss(arch), "{arch}");
+    }
+    for arch in ["rdna2", "ada", "arc", "unknown"] {
+        assert!(!radeon_dlss(arch), "{arch}");
+    }
 }
 
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
@@ -256,6 +277,8 @@ mod tests {
             (None, None),
         ] {
             let hardware = Hardware {
+                radeon_dlss: false,
+                neuralhub: false,
                 arch: architecture(name),
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,

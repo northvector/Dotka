@@ -58,7 +58,15 @@ enum Source {
     Files {
         base: &'static str,
     },
+    /// Pinned archives extracted whole into a folder that is theirs alone,
+    /// and replaced as one. Its members are the files that mark it.
+    Folder {
+        archives: &'static [(&'static str, &'static str)],
+    },
 }
+
+/// Lists what a [`Source::Folder`] was made of: its archives, then each file's size and path.
+const CONTENTS: &str = "package.txt";
 
 struct Package {
     id: &'static str,
@@ -283,6 +291,49 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
+        id: "opennr",
+        title: "DLSS for Radeon (OpenSR 0.1.4, OpenRR 0.2.2, OpenFG 0.1.3)",
+        detail: "Runs DLSS on Radeon RX 7000 and 9000 cards.",
+        folder: "opennr",
+        source: Source::Folder {
+            archives: &[
+                (
+                    "https://github.com/OpenNeuralRendering/OpenSR/releases/download/v0.1.4/OpenSR-0.1.4.zip",
+                    "4d866904a161aad47cc57fcc0c6412d0888b1c67cda24a6dbaae1018619096d5",
+                ),
+                (
+                    "https://github.com/OpenNeuralRendering/OpenRR/releases/download/v0.2.2/openrr-0.2.2.zip",
+                    "b3cb8b2d7d6eaf32ed92ce09de67d836f870ba00be6efc5a0ef608f7169d4c87",
+                ),
+                (
+                    "https://github.com/OpenNeuralRendering/OpenRR/releases/download/v0.2.2/openrr-gfx11-0.2.2.zip",
+                    "06ff5fc08e97f27b937e9559ab610871798f8ee38afe18812c0b6b2e816363c4",
+                ),
+                (
+                    "https://github.com/OpenNeuralRendering/OpenFG/releases/download/v0.1.3/OpenFG-0.1.3.zip",
+                    "0c2283fd4474498cf458ee48570dfd6a3ce99280e62bf7cec7dffaf83ec8f68c",
+                ),
+            ],
+        },
+        members: &[
+            Member::new(
+                "OpenSrRuntime.dll",
+                "OpenSrRuntime.dll",
+                "2788843104c7b18d292565edba97df2acca29ed90915f6a8426b666a46183378",
+            ),
+            Member::new(
+                "OpenNrRrRuntime.dll",
+                "OpenNrRrRuntime.dll",
+                "ac1500523defbb624a6ee872a1f15c3ef5d0ccb726e07588f9e273e9d8b82a67",
+            ),
+            Member::new(
+                "OpenFgRuntime.dll",
+                "OpenFgRuntime.dll",
+                "a355cb4169c6d09d21d4ccbc3da71439fce1cda596f6556ec97977c1e66dc3d6",
+            ),
+        ],
+    },
+    Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
         detail: "XeSS upscaling and frame generation.",
@@ -476,6 +527,15 @@ fn status(root: &Path, package: &Package) -> Status {
             mismatched.push(member.name);
         }
     }
+    if let Source::Folder { archives } = package.source
+        && missing.is_empty()
+    {
+        match folder_state(&dir, archives) {
+            State::Missing => missing.push(CONTENTS),
+            State::Installed => mismatched.push(CONTENTS),
+            State::Verified => {}
+        }
+    }
     let status = if !missing.is_empty() {
         State::Missing
     } else if !mismatched.is_empty() {
@@ -492,6 +552,28 @@ fn status(root: &Path, package: &Package) -> Status {
         missing,
         mismatched,
     }
+}
+
+/// Whether everything [`stage_folder`] wrote is still there. The sizes alone,
+/// for the files are many; the libraries are hashed as every package's are.
+fn folder_state(dir: &Path, archives: &[(&str, &str)]) -> State {
+    let Ok(contents) = fs::read_to_string(dir.join(CONTENTS)) else {
+        return State::Missing;
+    };
+    let mut pins = Vec::new();
+    let mut changed = false;
+    for line in contents.lines() {
+        match line.split_once(' ') {
+            Some(("archive", pin)) => pins.push(pin),
+            Some((size, path)) => match fs::metadata(dir.join(path)) {
+                Ok(file) => changed |= size.parse() != Ok(file.len()),
+                Err(_) => return State::Missing,
+            },
+            None => changed = true,
+        }
+    }
+    changed |= !pins.into_iter().eq(archives.iter().map(|(_, pin)| *pin));
+    if changed { State::Installed } else { State::Verified }
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
@@ -678,6 +760,101 @@ fn extract<'a>(
         .collect()
 }
 
+/// Extracts the whole of a [`Source::Folder`]'s archives, given in their order.
+fn stage_folder(files: Vec<impl Read + Seek>, root: &Path, package: &Package) -> Result<tempfile::TempDir> {
+    let Source::Folder { archives } = package.source else {
+        bail!("{} is not a folder of archives", package.title);
+    };
+    ensure!(files.len() == archives.len(), "{} needs {} archives", package.title, archives.len());
+    let staged = tempfile::Builder::new().prefix(".larp-stage-").tempdir_in(root)?;
+    let mut contents = String::new();
+    let mut left = MAX_DOWNLOAD;
+    for (mut file, (_, pin)) in files.into_iter().zip(archives) {
+        file.seek(SeekFrom::Start(0))?;
+        verify(&hash(&mut file, MAX_DOWNLOAD)?, pin, "the runtime archive")?;
+        file.seek(SeekFrom::Start(0))?;
+        contents.push_str(&format!("archive {pin}\n"));
+        let mut archive = ZipArchive::new(file).context("Opening the runtime archive")?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().replace('\\', "/");
+            let path = entry.enclosed_name().with_context(|| format!("Unsafe path in the runtime archive: {name}"))?;
+            let path = staged.path().join(path);
+            fs::create_dir_all(path.parent().context("Missing runtime directory")?)?;
+            let mut output = File::create_new(&path).with_context(|| format!("Extracting {name}"))?;
+            let bytes = std::io::copy(&mut entry.by_ref().take(left + 1), &mut output)?;
+            left = left.checked_sub(bytes).context("The runtime archive exceeds the size limit")?;
+            contents.push_str(&format!("{bytes} {name}\n"));
+        }
+    }
+    for member in package.members {
+        let file = File::open(staged.path().join(member.name))
+            .with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
+        verify(&hash(file, member.size_limit())?, member.sha256, member.name)?;
+    }
+    fs::write(staged.path().join(CONTENTS), contents)?;
+    Ok(staged)
+}
+
+/// Antivirus software may still be reading what was just written, and a
+/// folder with an open file in it cannot be renamed.
+fn rename_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn guarded_commit_folder(root: &Path, package: &Package, staged: tempfile::TempDir, batch: Option<&InstallBatch>) -> Result<()> {
+    let _transaction = crate::updater::begin_file_transaction()?;
+    commit_folder(root, package, staged, batch)
+}
+
+/// Puts a staged folder in the place of the one before it, or leaves that one as it was.
+fn commit_folder(root: &Path, package: &Package, staged: tempfile::TempDir, batch: Option<&InstallBatch>) -> Result<()> {
+    if let Some(batch) = batch {
+        batch.remaining()?;
+    }
+    let dir = root.join(package.folder);
+    let mut old = None;
+    if fs::symlink_metadata(&dir).is_ok() {
+        let holder = tempfile::Builder::new().prefix(&format!("{}-old-", package.folder)).tempdir_in(root)?;
+        let kept = holder.path().join(package.folder);
+        rename_folder(&dir, &kept)
+            .with_context(|| format!("Replacing {}. Close the game and try again", dir.display()))?;
+        old = Some((holder, kept));
+    }
+    if let Err(error) = rename_folder(staged.path(), &dir) {
+        let mut error = anyhow::Error::from(error).context(format!("Installing {}", dir.display()));
+        if let Some((holder, kept)) = old
+            && let Err(failure) = rename_folder(&kept, &dir)
+        {
+            error = error.context(format!("Restoring {} from {}: {failure}", dir.display(), kept.display()));
+            let _ = holder.keep();
+        }
+        return Err(error);
+    }
+    // It has moved: nothing is left under the staged name to clean up.
+    let _ = staged.keep();
+    if let Some((holder, kept)) = old
+        && !kept.join(CONTENTS).is_file()
+        && fs::read_dir(&kept).is_ok_and(|mut files| files.next().is_some())
+    {
+        // Not one this launcher made, so what is in it is the player's.
+        let _ = holder.keep();
+    }
+    Ok(())
+}
+
 struct InstalledFile {
     destination: PathBuf,
     backup: Option<tempfile::TempPath>,
@@ -844,8 +1021,18 @@ fn install_one(
     current: &Status,
     batch: &InstallBatch,
 ) -> Result<()> {
-    let (dir, _guard) = prepare_dir(root, package)?;
     let report = |message: &str, bytes, total| progress(app, package, message, bytes, total);
+    if let Source::Folder { archives } = package.source {
+        let files = archives
+            .iter()
+            .map(|(url, _)| download(report, client, package, root, url, "Downloading official archive", batch))
+            .collect::<Result<Vec<_>>>()?;
+        progress(app, package, "Verifying archive files", 0, None);
+        let staged = stage_folder(files, root, package)?;
+        progress(app, package, "Installing verified files", 0, None);
+        return guarded_commit_folder(root, package, staged, Some(batch));
+    }
+    let (dir, _guard) = prepare_dir(root, package)?;
     let missing = batch.automatic.then_some(current.missing.as_slice());
     let staged = match package.source {
         Source::Archive { url, .. } => {
@@ -881,6 +1068,7 @@ fn install_one(
             }
             staged
         }
+        Source::Folder { .. } => unreachable!("returned above"),
     };
     progress(app, package, "Installing verified files", 0, None);
     guarded_commit(&dir, staged, Some(batch))
@@ -935,6 +1123,9 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBa
 pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Result<()> {
     let package = lookup(id)?;
     ensure!(!files.is_empty(), "Choose at least one runtime file");
+    if let Source::Folder { archives } = package.source {
+        return import_folder(app, root, package, archives, files);
+    }
     let (dir, _guard) = prepare_dir(root, package)?;
     let mut staged = Vec::new();
     for file in files {
@@ -967,6 +1158,35 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
         }
     }
     guarded_commit(&dir, staged, None)
+}
+
+/// All of a [`Source::Folder`]'s archives are needed at once, chosen in any order.
+fn import_folder(
+    app: &AppHandle,
+    root: &Path,
+    package: &Package,
+    archives: &[(&str, &str)],
+    files: &[PathBuf],
+) -> Result<()> {
+    progress(app, package, "Verifying archive files", 0, None);
+    let mut found: Vec<Option<File>> = archives.iter().map(|_| None).collect();
+    for path in files {
+        let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+        let actual = hash(&mut file, MAX_DOWNLOAD)?;
+        let at = archives.iter().position(|(_, pin)| actual.eq_ignore_ascii_case(pin)).with_context(|| {
+            format!("SHA-256 mismatch: {} does not match a file for {}", path.display(), package.title)
+        })?;
+        found[at] = Some(file);
+    }
+    let files = found
+        .into_iter()
+        .zip(archives)
+        .map(|(file, (url, _))| {
+            file.with_context(|| format!("Choose {} as well", url.rsplit('/').next().unwrap_or(url)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let staged = stage_folder(files, root, package)?;
+    guarded_commit_folder(root, package, staged, None)
 }
 
 #[cfg(test)]

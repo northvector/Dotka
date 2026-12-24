@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Built-in DLSS on Radeon RX 7000 and 9000 (experimental).** DLSS upscaling, Ray Reconstruction and 2× frame generation now work without installing NeuralHub. Choose DLSS and the launcher downloads the open-source OpenSR, OpenRR and OpenFG runtimes by [OpenNeuralRendering](https://github.com/OpenNeuralRendering). Auto still means FSR. Existing NeuralHub installs stay in use, with 3× and 4×. Set **Settings → Advanced → DLSS runtime for Radeon** to **Built-in** to switch. Shader translation is unchanged.
+- The DLSS presets chosen in the launcher now reach the game on Radeon.
+
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.

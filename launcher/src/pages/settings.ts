@@ -297,7 +297,7 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
     }
     return ''
   }
-  if (host.querySelector('#row-frame_generation, #row-frame_generator, #row-useMfgUnlocker, #row-neural_rendering, #row-dlssInt8')) {
+  if (host.querySelector('#row-frame_generation, #row-frame_generator, #row-useMfgUnlocker, #row-neural_rendering, #row-dlssInt8, #row-radeonRuntime')) {
     return neuralRenderingWarning() + runtimeNote('dlss')
   }
   return ''

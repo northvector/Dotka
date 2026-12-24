@@ -999,12 +999,14 @@ function fitTopBar(): void {
     return span + 2 * padding > nav.getBoundingClientRect().width + 0.5
   }
   // Keep the official domain visible as long as the navigation fits.
-  top.classList.remove('compact-links', 'support-icons', 'icon-links')
+  top.classList.remove('compact-links', 'support-icons', 'icon-links', 'small-brand')
   if (!overflows()) return
   top.classList.add('compact-links')
   if (!overflows()) return
   top.classList.add('support-icons')
-  if (overflows()) top.classList.add('icon-links')
+  if (!overflows()) return
+  top.classList.add('icon-links')
+  if (overflows()) top.classList.add('small-brand')
 }
 
 function fitShell(): void {
@@ -1032,7 +1034,7 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>VODKA</b></div>
+        <div class="brand" data-tauri-drag-region>${brandMark}<span class="brand-name" data-tauri-drag-region><b data-tauri-drag-region>NVODKA-AMD</b><small data-tauri-drag-region>by Northvector</small></span></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"

@@ -154,7 +154,8 @@ export function smartFrameGeneration(enabled = true): GraphicsPreset {
   const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
   // Never trade away the player's neural rendering preference in an automatic preset.
   const unlock = provider === 'unlocker' && streamlineReady && mfgReady && settingValue('neural_rendering') !== 'on'
-  const dlss = streamlineReady && (provider === 'native' || provider === 'int8' || unlock)
+  // Presets stay with FSR on Radeon, where DLSS is the player's own choice.
+  const dlss = isNvidiaGpu() && streamlineReady && (provider === 'native' || provider === 'int8' || unlock)
   return {
     launch: { useMfgUnlocker: unlock },
     settings: { frame_generator: dlss ? 'dlss' : 'fsr', frame_generation: '2x' },

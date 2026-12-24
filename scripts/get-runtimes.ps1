@@ -7,6 +7,7 @@ Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
 Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
+Use OpenNR to run DLSS on Radeon RX 7000 and 9000 cards.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
@@ -19,7 +20,7 @@ param(
     [string]$Destination,
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'OpenNR', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
     })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
@@ -96,6 +97,26 @@ $runtimes = @{
             (New-RuntimeFile 'dlssg_sm86/rr/nvngx_dlssd.dll' '8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf')
             (New-RuntimeFile 'dlssg_sm86/rr/rr_kernels.dll' '66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a')
             (New-RuntimeFile 'THIRD_PARTY_NOTICES.txt' '4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9')
+        )
+    }
+    # Extracted whole into a folder of its own, which is replaced as one.
+    OpenNR = @{
+        Label = 'DLSS for Radeon (OpenSR 0.1.4, OpenRR 0.2.2, OpenFG 0.1.3)'
+        Folder = 'opennr'
+        Archives = @(
+            @{ Uri = 'https://github.com/OpenNeuralRendering/OpenSR/releases/download/v0.1.4/OpenSR-0.1.4.zip'
+               Sha256 = '4d866904a161aad47cc57fcc0c6412d0888b1c67cda24a6dbaae1018619096d5' }
+            @{ Uri = 'https://github.com/OpenNeuralRendering/OpenRR/releases/download/v0.2.2/openrr-0.2.2.zip'
+               Sha256 = 'b3cb8b2d7d6eaf32ed92ce09de67d836f870ba00be6efc5a0ef608f7169d4c87' }
+            @{ Uri = 'https://github.com/OpenNeuralRendering/OpenRR/releases/download/v0.2.2/openrr-gfx11-0.2.2.zip'
+               Sha256 = '06ff5fc08e97f27b937e9559ab610871798f8ee38afe18812c0b6b2e816363c4' }
+            @{ Uri = 'https://github.com/OpenNeuralRendering/OpenFG/releases/download/v0.1.3/OpenFG-0.1.3.zip'
+               Sha256 = '0c2283fd4474498cf458ee48570dfd6a3ce99280e62bf7cec7dffaf83ec8f68c' }
+        )
+        Files = @(
+            (New-RuntimeFile 'OpenSrRuntime.dll' '2788843104c7b18d292565edba97df2acca29ed90915f6a8426b666a46183378')
+            (New-RuntimeFile 'OpenNrRrRuntime.dll' 'ac1500523defbb624a6ee872a1f15c3ef5d0ccb726e07588f9e273e9d8b82a67')
+            (New-RuntimeFile 'OpenFgRuntime.dll' 'a355cb4169c6d09d21d4ccbc3da71439fce1cda596f6556ec97977c1e66dc3d6')
         )
     }
     Streamline = @{
@@ -186,6 +207,76 @@ function Get-VerificationError {
     }
 }
 
+# Reads package.txt, which lists the archives and each file's size. Keep in step with
+# folder_state in the launcher's runtimes.rs.
+function Test-FolderContents {
+    param([string]$Folder, $Archives)
+
+    $list = [IO.Path]::Combine($Folder, 'package.txt')
+    if (-not [IO.File]::Exists($list)) { return $false }
+    $pins = @()
+    foreach ($line in [IO.File]::ReadAllLines($list)) {
+        $first, $rest = $line -split ' ', 2
+        if ($first -eq 'archive') { $pins += $rest; continue }
+        $file = New-Object IO.FileInfo ([IO.Path]::Combine($Folder, $rest))
+        if (-not $file.Exists -or "$($file.Length)" -ne $first) { return $false }
+    }
+    ($pins -join ',') -eq (@($Archives | ForEach-Object { $_.Sha256 }) -join ',')
+}
+
+function Expand-RuntimeFolder {
+    param([string[]]$Paths, $Archives, [string]$Folder)
+
+    $root = [IO.Path]::GetFullPath($Folder).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $contents = New-Object Text.StringBuilder
+    for ($i = 0; $i -lt $Archives.Count; $i++) {
+        $problem = Get-VerificationError $Paths[$i] $Archives[$i].Sha256
+        if ($problem) { throw "$($Archives[$i].Uri) failed verification: $problem." }
+        [void]$contents.Append("archive $($Archives[$i].Sha256)`n")
+        $zip = [IO.Compression.ZipFile]::OpenRead($Paths[$i])
+        try {
+            foreach ($entry in $zip.Entries) {
+                $name = $entry.FullName.Replace('\', '/')
+                if ($name.EndsWith('/')) { continue }
+                $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $name))
+                if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Unsafe path in the runtime archive: $name"
+                }
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+                [void]$contents.Append("$($entry.Length) $name`n")
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    }
+    [IO.File]::WriteAllText([IO.Path]::Combine($root, 'package.txt'), $contents.ToString())
+}
+
+# A folder that lists no contents was not made here, so it is kept beside the new one.
+function Install-RuntimeFolder {
+    param([string]$Stage, [string]$Folder)
+
+    $old = $null
+    if ([IO.Directory]::Exists($Folder)) {
+        $old = "$Folder-old-" + [guid]::NewGuid().ToString('N')
+        [IO.Directory]::Move($Folder, $old)
+    }
+    try {
+        [IO.Directory]::Move($Stage, $Folder)
+    } catch {
+        if ($old) { [IO.Directory]::Move($old, $Folder) }
+        throw
+    }
+    if ($old) {
+        if ([IO.File]::Exists([IO.Path]::Combine($old, 'package.txt'))) {
+            [IO.Directory]::Delete($old, $true)
+        } else {
+            Write-Host "The folder that was there is now '$old'."
+        }
+    }
+}
+
 function Save-UpstreamFile {
     param([string]$Uri, [string]$Path)
 
@@ -232,7 +323,8 @@ try {
         $missing = @($runtime.Files | Where-Object {
             Get-VerificationError (Join-Path $folder $_.Name) $_.Sha256 $runtime.Signer
         })
-        if ($missing.Count -eq 0) {
+        $whole = -not $runtime.Archives -or (Test-FolderContents $folder $runtime.Archives)
+        if ($missing.Count -eq 0 -and $whole) {
             Write-Host "$($runtime.Label) is already verified in '$folder'."
             continue
         }
@@ -244,6 +336,28 @@ try {
         try {
             New-Item -ItemType Directory -Path $stage | Out-Null
             Write-Host "Downloading $($runtime.Label)..."
+            if ($runtime.Archives) {
+                $paths = @()
+                foreach ($archive in $runtime.Archives) {
+                    $paths += Join-Path $stage "$($paths.Count).zip"
+                    Save-UpstreamFile $archive.Uri $paths[-1]
+                }
+                # Extracted beside its place, so that the move there is a rename.
+                $newFolder = "$folder-new-" + [guid]::NewGuid().ToString('N')
+                try {
+                    [void][IO.Directory]::CreateDirectory($newFolder)
+                    Expand-RuntimeFolder $paths $runtime.Archives $newFolder
+                    foreach ($file in $runtime.Files) {
+                        $problem = Get-VerificationError (Join-Path $newFolder $file.Name) $file.Sha256
+                        if ($problem) { throw "$($file.Name) failed verification: $problem." }
+                    }
+                    Install-RuntimeFolder $newFolder $folder
+                } finally {
+                    if ([IO.Directory]::Exists($newFolder)) { [IO.Directory]::Delete($newFolder, $true) }
+                }
+                Write-Host "Verified runtime files are in '$folder'."
+                continue
+            }
             if ($runtime.Archive) {
                 $archive = Join-Path $stage 'archive.part'
                 Save-UpstreamFile $runtime.Archive $archive

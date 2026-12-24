@@ -320,5 +320,21 @@
     "settings": {"ray_reconstruction":"on","frame_warp":"on","frame_generation":"2x","upscaler_mode":"performance"},
     "estimate": 7145, "budget": 7209, "verdict": "tight",
     "flagged": ["console","resolution","ray_reconstruction","frame_generation","frame_warp","texture_detail"], "trim": []
+  },
+  {
+    "name": "Radeon with NeuralHub budgets DLSS, Ray Reconstruction and 4x",
+    "gpu": "AMD Radeon RX 9070 XT", "arch": "rdna4", "gb": 16, "radeonDlss": true,
+    "launch": {"resolution":"1920x1080"},
+    "settings": {"upscaler":"dlss","ray_reconstruction":"on","frame_generation":"4x","frame_generator":"dlss"},
+    "estimate": 7150, "budget": 14784, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "XeSS MFG at 6x is extrapolated from 4x",
+    "gpu": "AMD Radeon RX 9070 XT", "arch": "rdna4", "gb": 16,
+    "launch": {"resolution":"1920x1080"},
+    "settings": {"upscaler":"fsr","frame_generation":"6x","frame_generator":"xemfg"},
+    "estimate": 6965, "budget": 14784, "verdict": "fits",
+    "flagged": [], "trim": []
   }
 ]
